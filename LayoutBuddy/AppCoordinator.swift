@@ -146,7 +146,8 @@ final class AppCoordinator: NSObject {
         let targetLangPrefix: String       // "en" or "uk"
         let keystrokeOnly: Bool            // true when saved blindly
         var wordsAhead: Int = 0            // words typed after this one
-        var charsAfter: Int = 0            // typed chars between the word and the caret (blind only)
+        var charsAfter: Int = 0            // chars between the word and the caret when saved
+        var typedMark: Int? = nil          // `typedChars` when saved; nil: keystrokes can't reach it
     }
     private var ambiguityStack: [AmbiguousCandidate] = []
     private let ambiguityMax = 5
@@ -160,6 +161,37 @@ final class AppCoordinator: NSObject {
 
     private func isReachable(wordsAhead: Int, keystrokeOnly: Bool) -> Bool {
         wordsAhead <= (keystrokeOnly ? maxWordsBackKeystrokes : maxWordsBackAX)
+    }
+
+    /// Characters the user has typed into the app (our own synthetic keys
+    /// excluded). Keystroke edits compare it with a record's `typedMark` to
+    /// know exactly how far the caret has moved past the word since — a space
+    /// after a comma, a second Return or digits end no word but move it too.
+    private var typedChars = 0
+    /// Keystroke edits reach back over at most this many characters typed
+    /// after a word was saved (beyond its own boundary).
+    private let maxCharsSinceForKeystrokes = 3
+
+    /// How many characters lie between a saved word and the caret, or nil when
+    /// keystrokes can't reach it reliably.
+    private func keystrokeStepsBack(wordsAhead: Int, charsAfter: Int, typedMark: Int?) -> Int? {
+        guard isReachable(wordsAhead: wordsAhead, keystrokeOnly: true), let mark = typedMark else { return nil }
+        let since = typedChars - mark
+        guard since >= 0, since <= maxCharsSinceForKeystrokes else { return nil }
+        return charsAfter + since
+    }
+
+    /// Counts a character the user typed and forgets keystroke-only fixes
+    /// that it moved out of reach.
+    private func noteTypedCharacters(_ delta: Int) {
+        typedChars += delta
+        ambiguityStack.removeAll {
+            $0.keystrokeOnly && keystrokeStepsBack(wordsAhead: $0.wordsAhead, charsAfter: $0.charsAfter, typedMark: $0.typedMark) == nil
+        }
+        if let undo = lastCorrectionUndo, undo.keystrokeOnly,
+           keystrokeStepsBack(wordsAhead: undo.wordsAhead, charsAfter: undo.charsAfter, typedMark: undo.typedMark) == nil {
+            lastCorrectionUndo = nil
+        }
     }
     private let contextRadius = 8
 
@@ -192,17 +224,20 @@ final class AppCoordinator: NSObject {
     private struct CorrectionUndo {
         let element: AXUIElement?
         let pid: pid_t
-        let range: CFRange?
-        let original: String
-        let corrected: String
+        var range: CFRange?
+        var original: String
+        var corrected: String
         let before: String
         let after: String
         let restoreLangPrefix: String
         let keystrokeOnly: Bool
         var wordsAhead: Int = 0
-        /// Blind undos only: characters typed after the corrected word (its
-        /// boundary and trailing punctuation), which sit between it and the caret.
+        /// Characters between the corrected word and the caret when it was
+        /// saved (its boundary and trailing punctuation).
         var charsAfter: Int = 0
+        /// `typedChars` when saved. Keystroke edits step back over
+        /// `charsAfter` plus everything typed since; nil when that's unknown.
+        var typedMark: Int? = nil
         /// Set for automatic corrections: undoing one means the word was meant
         /// as typed, so it goes into the user's dictionary for its language.
         var learnOnUndo: LearnedWord? = nil
@@ -685,6 +720,7 @@ final class AppCoordinator: NSObject {
                 loseTrackOfText("backspace into older text")
             } else {
                 wordParser.removeLast()
+                noteTypedCharacters(-1)
             }
             return Unmanaged.passUnretained(event)
         }
@@ -694,6 +730,12 @@ final class AppCoordinator: NSObject {
         }
 
         dlog("[KEY] decoded scalar=\(scalar) buffer=\(wordParser.buffer)")
+        let currentIsLatin = testLatinLayoutOverride ?? isLayoutLatin(layoutManager.currentInputSourceID())
+        let isWordLetter = wordParser.isLatinLetter(scalar) || wordParser.isCyrillicLetter(scalar)
+            || (currentIsLatin && wordParser.isMappedLatinPunctuation(scalar))
+        // Count what lands in the text. A letter is counted once the word it
+        // may end (script change) has been dealt with, as it comes after it.
+        if !isWordLetter, Self.insertsText(scalar) { noteTypedCharacters(1) }
 
         if inEmail {
             if CharacterSet.whitespacesAndNewlines.contains(scalar) {
@@ -710,8 +752,7 @@ final class AppCoordinator: NSObject {
             return Unmanaged.passUnretained(event)
         }
 
-        let currentIsLatin = testLatinLayoutOverride ?? isLayoutLatin(layoutManager.currentInputSourceID())
-        if wordParser.isLatinLetter(scalar) || wordParser.isCyrillicLetter(scalar) || (currentIsLatin && wordParser.isMappedLatinPunctuation(scalar)) {
+        if isWordLetter {
             dlog("[KEY] letters case buffer=\(wordParser.buffer) scalar=\(scalar)")
             if let first = wordParser.buffer.unicodeScalars.first {
                 let firstIsLatin = wordParser.isLatinLetter(first) || wordParser.isMappedLatinPunctuation(first)
@@ -725,6 +766,7 @@ final class AppCoordinator: NSObject {
                 }
             }
             dlog("[KEY] after script block buffer=\(wordParser.buffer)")
+            noteTypedCharacters(1)
             wordParser.append(character: scalar)
             return Unmanaged.passUnretained(event)
         }
@@ -763,6 +805,13 @@ final class AppCoordinator: NSObject {
         textBeforeWordUnknown = false
         if endsWord { bumpWordsAhead() }
         return Unmanaged.passUnretained(event)
+    }
+
+    /// Whether a key's character goes into the text: printable characters,
+    /// Return and Tab — not Escape or the function-key range.
+    private static func insertsText(_ scalar: UnicodeScalar) -> Bool {
+        if scalar == "\r" || scalar == "\n" || scalar == "\t" { return true }
+        return scalar.value >= 0x20 && scalar.value != 0x7F && !(0xF700...0xF8FF).contains(scalar.value)
     }
 
     /// "⌃⌥⇧⌘"-style text for diagnostics.
@@ -856,27 +905,37 @@ final class AppCoordinator: NSObject {
         // The buffer may be the tail of a longer word we didn't see typed
         // (after a click, shortcut…). Let the boundary through and check the
         // field once, off the event tap, before deciding anything.
+        // A punctuation key is converted with the word only if it was typed
+        // in the word's layout (not after switching layouts by hand).
+        let layoutIsLatin = testLatinLayoutOverride ?? isLayoutLatin(layoutManager.currentInputSourceID())
+        let boundaryInSourceLayout = layoutIsLatin == (source == .latin)
         if textBeforeWordUnknown {
             textBeforeWordUnknown = false
-            processIfWholeWordLater(wordParser.buffer, typedIn: source, boundary: boundary)
+            processIfWholeWordLater(wordParser.buffer, typedIn: source, boundary: boundary,
+                                    boundaryInSourceLayout: boundaryInSourceLayout, typedMark: typedChars)
             return false
         }
 
         let (core, trailing, decision) = decider.decide(token: wordParser.buffer, typedIn: source)
         return act(on: decision, core: core, trailing: trailing, source: source,
-                   keepFollowingBoundary: keepFollowingBoundary, boundary: boundary)
+                   keepFollowingBoundary: keepFollowingBoundary, boundary: boundary,
+                   boundaryInSourceLayout: boundaryInSourceLayout, typedMark: typedChars)
     }
 
     /// Carries out a decision for a just-finished word. Returns true when the
     /// word is being replaced (so the caller swallows a normal boundary).
+    /// - Parameter typedMark: `typedChars` with the boundary counted.
     private func act(on decision: LayoutDecider.Decision,
                      core: String,
                      trailing: String,
                      source: KeyboardLayoutConverter.Script,
                      keepFollowingBoundary: Bool,
-                     boundary: UnicodeScalar?) -> Bool {
+                     boundary: UnicodeScalar?,
+                     boundaryInSourceLayout: Bool,
+                     typedMark: Int) -> Bool {
         let curLangPrefix = source.languagePrefix
         let otherLangPrefix = oppositeLanguagePrefix(curLangPrefix)
+        let typedBoundary = boundary != nil || keepFollowingBoundary
         dlog("[PROC] decision core=\(core) source=\(curLangPrefix) → \(decision)")
 
         switch decision {
@@ -884,61 +943,78 @@ final class AppCoordinator: NSObject {
             return false
         case .fixCase(let fixed):
             // Same layout, so no layout switch and the boundary stays as typed.
+            // Undoing it means the capitals were meant ("OAuth"): remember that.
             replaceLastWord(original: core, with: fixed, restoreLangPrefix: curLangPrefix, targetLangPrefix: curLangPrefix,
                             keepFollowingBoundary: keepFollowingBoundary,
                             boundary: keepFollowingBoundary ? nil : boundary,
-                            deleteCountOverride: core.count, trailing: trailing)
+                            deleteCountOverride: core.count, trailing: trailing, typedMark: typedMark,
+                            learnOnUndo: UserDictionary.Language(rawValue: curLangPrefix).map { LearnedWord(word: core, language: $0) })
             playSwitchSound()
             return true
         case .ambiguous(let converted):
             // The boundary (and any trailing punctuation) follows the word.
             captureAmbiguityLater(original: core, converted: converted, targetLangPrefix: otherLangPrefix,
-                                  charsAfter: trailing.count + 1)
+                                  charsAfter: trailing.count + (typedBoundary ? 1 : 0), typedMark: typedMark)
             return false
         case .convert(let converted):
             // The punctuation key that ended the word was typed in the wrong
             // layout too: "lzre.?" is "дякую," — Shift+/ is a comma there.
             var original = core, replacement = converted, trailingTyped = trailing
             var keepBoundary = keepFollowingBoundary
-            var newBoundary = boundary.map { convertedBoundary($0, from: source) }
-            if keepFollowingBoundary {
-                if let typed = boundary, let mapped = newBoundary, mapped != typed {
-                    // It's already in the field: make it part of the edit.
-                    original = core + trailing + String(Character(typed))
-                    replacement = converted + trailing + String(Character(mapped))
-                    trailingTyped = ""
-                    keepBoundary = false
+            var newBoundary = boundary
+            var undoText: (original: String, corrected: String)? = nil
+            if let typed = boundary, boundaryInSourceLayout {
+                let mapped = convertedBoundary(typed, from: source)
+                if mapped != typed {
+                    let typedText = core + trailing + String(Character(typed))
+                    let mappedText = converted + trailing + String(Character(mapped))
+                    if keepFollowingBoundary {
+                        // It's already in the field: make it part of the edit.
+                        original = typedText
+                        replacement = mappedText
+                        trailingTyped = ""
+                        keepBoundary = false
+                    } else {
+                        newBoundary = mapped
+                        // Undo brings the typed key back too ("lzre?", not "lzre,").
+                        undoText = (typedText, mappedText)
+                    }
                 }
-                newBoundary = nil
+                // An address typed on the Ukrainian layout: its "@" came out as
+                // a quote and is "@" again now — the rest up to the next space
+                // is the domain, typed in Latin, and must be left alone. Only
+                // if nothing was typed since (the delayed check runs later).
+                if mapped == "@", typedChars == typedMark {
+                    inEmail = true
+                    wordParser.clear()
+                }
             }
-            // An address typed on the Ukrainian layout: its "@" came out as a
-            // quote and is "@" again now — the rest up to the next space is the
-            // domain, typed in Latin, and must be left alone like any address.
-            if boundary.map({ convertedBoundary($0, from: source) }) == "@" {
-                inEmail = true
-                wordParser.clear()
-            }
+            if keepFollowingBoundary { newBoundary = nil }
             replaceLastWord(original: original, with: replacement, restoreLangPrefix: curLangPrefix, targetLangPrefix: otherLangPrefix,
                             keepFollowingBoundary: keepBoundary, boundary: newBoundary,
-                            deleteCountOverride: original.count, trailing: trailingTyped,
+                            deleteCountOverride: original.count, trailing: trailingTyped, typedMark: typedMark, undoText: undoText,
                             learnOnUndo: UserDictionary.Language(rawValue: curLangPrefix).map { LearnedWord(word: core, language: $0) })
             playSwitchSound(); menuBar.updateStatusTitleAndColor()
             return true
         }
     }
 
-    /// The character the same key types in the other layout ("?" → ",").
+    /// The character the same key types in the other layout ("?" → ","),
+    /// when that is punctuation too: a shifted punctuation key that types a
+    /// letter there (":" → "Ж") is far more likely meant as typed.
     private func convertedBoundary(_ boundary: UnicodeScalar, from source: KeyboardLayoutConverter.Script) -> UnicodeScalar {
         let other: KeyboardLayoutConverter.Script = source == .latin ? .cyrillic : .latin
         let mapped = KeyboardLayoutConverter.convert(String(Character(boundary)), from: source, to: other)
-        return mapped.unicodeScalars.count == 1 ? mapped.unicodeScalars.first! : boundary
+        guard mapped.unicodeScalars.count == 1, let scalar = mapped.unicodeScalars.first,
+              !CharacterSet.letters.contains(scalar) else { return boundary }
+        return scalar
     }
 
     /// For a word whose start we didn't see: once the app has taken the
     /// boundary, read the field and decide only if the buffered text really is
     /// a whole word there. Without a readable field it stays untouched.
     private func processIfWholeWordLater(_ token: String, typedIn source: KeyboardLayoutConverter.Script,
-                                         boundary: UnicodeScalar?) {
+                                         boundary: UnicodeScalar?, boundaryInSourceLayout: Bool, typedMark: Int) {
         if isRunningUnitTests || testSimulationMode {
             dlog("[PROC] skip: word start unknown")
             return
@@ -957,7 +1033,8 @@ final class AppCoordinator: NSObject {
                 let (core, trailing, decision) = self.decider.decide(token: token, typedIn: source)
                 // The boundary already went through to the app.
                 _ = self.act(on: decision, core: core, trailing: trailing, source: source,
-                             keepFollowingBoundary: true, boundary: boundary)
+                             keepFollowingBoundary: true, boundary: boundary,
+                             boundaryInSourceLayout: boundaryInSourceLayout, typedMark: typedMark)
             }
         }
         check(after: Timing.commitDelay, retry: true)
@@ -971,7 +1048,8 @@ final class AppCoordinator: NSObject {
                                    corrected: String,
                                    restoreLangPrefix: String,
                                    wordsAhead: Int = 0,
-                                   charsAfter: Int = 0) {
+                                   charsAfter: Int = 0,
+                                   typedMark: Int? = nil) {
         guard !original.isEmpty, !corrected.isEmpty else { return }
         lastCorrectionUndo = CorrectionUndo(
             element: nil,
@@ -984,7 +1062,8 @@ final class AppCoordinator: NSObject {
             restoreLangPrefix: restoreLangPrefix,
             keystrokeOnly: true,
             wordsAhead: wordsAhead,
-            charsAfter: charsAfter
+            charsAfter: charsAfter,
+            typedMark: typedMark
         )
     }
 
@@ -1080,8 +1159,14 @@ final class AppCoordinator: NSObject {
     /// write, wait until the clipboard has been quiet for a while, read and
     /// restore — and for a short time afterwards, undo any further write of
     /// the same copy.
+    private var clipboardCopyGeneration = 0
+
     private func copySelectionKeepingClipboard(_ done: @escaping (String?) -> Void) {
         let pb = NSPasteboard.general
+        // A guard still watching for an earlier copy's late write stops here:
+        // the clipboard is about to change on purpose.
+        clipboardCopyGeneration += 1
+        let generation = clipboardCopyGeneration
         let snapshot = PasteboardSnapshot(from: pb)
         pb.clearContents()
         var lastCount = pb.changeCount
@@ -1099,8 +1184,10 @@ final class AppCoordinator: NSObject {
         }
         // After restoring: a late write of the same copy is put back too.
         func guardRestore(copied: String?, restoredCount: Int, ticksLeft: Int) {
-            guard ticksLeft > 0 else { return }
+            // Nothing was copied: no late write to recognise.
+            guard ticksLeft > 0, copied != nil else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + poll) {
+                guard generation == self.clipboardCopyGeneration else { return }
                 var count = restoredCount
                 if pb.changeCount != restoredCount {
                     guard pb.string(forType: .string) == copied else { return }   // the user copied something
@@ -1180,8 +1267,8 @@ final class AppCoordinator: NSObject {
             learn(from: undo)
             return dlog("[UNDO] AX by range: \(undo.corrected) → \(undo.original)")
         }
-        guard isReachable(wordsAhead: undo.wordsAhead, keystrokeOnly: true) else {
-            dlog("[UNDO] \(undo.corrected) is \(undo.wordsAhead) words back; too far to reach with keystrokes")
+        guard keystrokeStepsBack(wordsAhead: undo.wordsAhead, charsAfter: undo.charsAfter, typedMark: undo.typedMark) != nil else {
+            dlog("[UNDO] \(undo.corrected) is out of reach for keystrokes (words ahead \(undo.wordsAhead))")
             NSSound.beep()
             return
         }
@@ -1222,7 +1309,9 @@ final class AppCoordinator: NSObject {
                 when: CFAbsoluteTimeGetCurrent(),
                 targetLangPrefix: targetLangPrefix,
                 keystrokeOnly: true,
-                wordsAhead: 0
+                wordsAhead: 0,
+                charsAfter: 0,
+                typedMark: typedChars
             )
             wordParser.clear()
 
@@ -1253,7 +1342,8 @@ final class AppCoordinator: NSObject {
                 let converted = convert(word, from: curLangPrefix, to: targetLangPrefix)
                 let original = String(testDocumentText[r])
                 testDocumentText.replaceSubrange(r, with: converted)
-                rememberBlindUndo(original: original, corrected: converted, restoreLangPrefix: curLangPrefix)
+                rememberBlindUndo(original: original, corrected: converted, restoreLangPrefix: curLangPrefix,
+                                  typedMark: typedChars)
             }
             playSwitchSound(); menuBar.updateStatusTitleAndColor()
             return
@@ -1306,9 +1396,26 @@ final class AppCoordinator: NSObject {
                                  boundary: UnicodeScalar? = nil,
                                  deleteCountOverride: Int? = nil,
                                  trailing: String = "",
+                                 typedMark: Int? = nil,
+                                 undoText: (original: String, corrected: String)? = nil,
                                  learnOnUndo: LearnedWord? = nil) {
         let deleteCount = deleteCountOverride ?? wordParser.buffer.count
         let initialUndoWordsAhead = (keepFollowingBoundary || boundary != nil) ? -1 : 0
+        let typedBoundary = boundary != nil || keepFollowingBoundary
+        /// Completes the undo record the edit just saved.
+        func finishUndo(charsAfter: Int) {
+            guard lastCorrectionUndo != nil else { return }
+            lastCorrectionUndo?.learnOnUndo = learnOnUndo
+            lastCorrectionUndo?.typedMark = typedMark
+            lastCorrectionUndo?.charsAfter = charsAfter
+            if let undoText {
+                // The converted punctuation is part of what undo restores.
+                lastCorrectionUndo?.original = undoText.original
+                lastCorrectionUndo?.corrected = undoText.corrected
+                lastCorrectionUndo?.charsAfter = 0
+                lastCorrectionUndo?.range = nil
+            }
+        }
         #if DEBUG
         if isRunningUnitTests || testSimulationMode {
             let removeCount = min(deleteCount + trailing.count, testDocumentText.count)
@@ -1318,7 +1425,7 @@ final class AppCoordinator: NSObject {
                 testDocumentText.unicodeScalars.append(s)
             }
             rememberBlindUndo(original: oldWord, corrected: newWord, restoreLangPrefix: restoreLangPrefix, wordsAhead: initialUndoWordsAhead)
-            lastCorrectionUndo?.learnOnUndo = learnOnUndo
+            finishUndo(charsAfter: trailing.count + (typedBoundary ? 1 : 0))
             return
         }
         #endif
@@ -1338,7 +1445,7 @@ final class AppCoordinator: NSObject {
                                              restoreLangPrefix: restoreLangPrefix,
                                              boundaryToInsert: boundaryToInsert) {
                 self.dlog("[REPLACE] AX edit applied: \(oldWord + trailing) → \(newWord + trailing)")
-                self.lastCorrectionUndo?.learnOnUndo = learnOnUndo
+                finishUndo(charsAfter: typedBoundary ? 1 : 0)   // trailing is part of the record
                 // The text edit needed no layout switch; switch only so the user
                 // continues typing in the target layout (UX).
                 let switchTo = self.layoutID(forLanguagePrefix: targetLangPrefix) ?? self.otherLayoutID()
@@ -1354,7 +1461,7 @@ final class AppCoordinator: NSObject {
                                                  restoreLangPrefix: restoreLangPrefix,
                                                  boundaryToInsert: boundaryToInsert) {
                     self.dlog("[REPLACE] AX edit applied on retry: \(oldWord) → \(newWord)")
-                    self.lastCorrectionUndo?.learnOnUndo = learnOnUndo
+                    finishUndo(charsAfter: typedBoundary ? 1 : 0)
                     self.isSynthesizing = false
                     let switchTo = self.layoutID(forLanguagePrefix: targetLangPrefix) ?? self.otherLayoutID()
                     self.ensureSwitch(to: switchTo) { self.menuBar.updateStatusTitleAndColor() }
@@ -1371,15 +1478,13 @@ final class AppCoordinator: NSObject {
                 let switchTo = self.layoutID(forLanguagePrefix: targetLangPrefix) ?? self.otherLayoutID()
                 // Re-type the swallowed boundary along with the word.
                 let boundaryText = boundary.map { String($0) } ?? ""
-                let typedBoundary = !boundaryText.isEmpty || keepFollowingBoundary
                 self.ensureSwitch(to: switchTo) {
                     self.typeUnicode(newWord + trailing + boundaryText)
                     // The boundary was already counted as a word by now, so no
                     // -1 here; the undo steps over the boundary and trailing
                     // punctuation that follow the word.
-                    self.rememberBlindUndo(original: oldWord, corrected: newWord, restoreLangPrefix: restoreLangPrefix,
-                                           charsAfter: trailing.count + (typedBoundary ? 1 : 0))
-                    self.lastCorrectionUndo?.learnOnUndo = learnOnUndo
+                    self.rememberBlindUndo(original: oldWord, corrected: newWord, restoreLangPrefix: restoreLangPrefix)
+                    finishUndo(charsAfter: trailing.count + (typedBoundary ? 1 : 0))
                     if keepFollowingBoundary { self.tapKey(.rightArrow) }
                     self.menuBar.updateStatusTitleAndColor()
                     self.isSynthesizing = false
@@ -1797,7 +1902,7 @@ final class AppCoordinator: NSObject {
     }
 
     // If AX fails at capture time, push a "blind" candidate so hotkey can still fix it.
-    private func pushBlindAmbiguity(original: String, converted: String, targetLangPrefix: String, charsAfter: Int) {
+    private func pushBlindAmbiguity(original: String, converted: String, targetLangPrefix: String, charsAfter: Int, typedMark: Int) {
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let cand = AmbiguousCandidate(
             element: nil, pid: pid, range: nil,
@@ -1805,7 +1910,7 @@ final class AppCoordinator: NSObject {
             before: "", after: "",
             when: CFAbsoluteTimeGetCurrent(),
             targetLangPrefix: targetLangPrefix,
-            keystrokeOnly: true, wordsAhead: 0, charsAfter: charsAfter
+            keystrokeOnly: true, wordsAhead: 0, charsAfter: charsAfter, typedMark: typedMark
         )
         ambiguityStack.append(cand)
         if ambiguityStack.count > ambiguityMax { _ = ambiguityStack.removeFirst() }
@@ -1817,6 +1922,7 @@ final class AppCoordinator: NSObject {
                                        converted: String,
                                        targetLangPrefix: String,
                                        charsAfter: Int,
+                                       typedMark: Int,
                                        delay: Double = Timing.captureTie) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             if self.isSynthesizing {
@@ -1824,17 +1930,19 @@ final class AppCoordinator: NSObject {
                                            converted: converted,
                                            targetLangPrefix: targetLangPrefix,
                                            charsAfter: charsAfter,
+                                           typedMark: typedMark,
                                            delay: delay)
             } else {
                 self.captureAmbiguity(original: original,
                                       converted: converted,
                                       targetLangPrefix: targetLangPrefix,
-                                      charsAfter: charsAfter)
+                                      charsAfter: charsAfter,
+                                      typedMark: typedMark)
             }
         }
     }
 
-    private func captureAmbiguity(original: String, converted: String, targetLangPrefix: String, charsAfter: Int) {
+    private func captureAmbiguity(original: String, converted: String, targetLangPrefix: String, charsAfter: Int, typedMark: Int) {
         if let el = axFocusedElement(), let caret = axSelectedRange(el) {
             let coreLen = (original as NSString).length
             if caret.location >= coreLen {
@@ -1858,7 +1966,9 @@ final class AppCoordinator: NSObject {
                         when: CFAbsoluteTimeGetCurrent(),
                         targetLangPrefix: targetLangPrefix,
                         keystrokeOnly: false,
-                        wordsAhead: 0
+                        wordsAhead: 0,
+                        charsAfter: charsAfter,
+                        typedMark: typedMark
                     )
                     ambiguityStack.append(cand)
                     if ambiguityStack.count > ambiguityMax { _ = ambiguityStack.removeFirst() }
@@ -1890,7 +2000,9 @@ final class AppCoordinator: NSObject {
                             when: CFAbsoluteTimeGetCurrent(),
                             targetLangPrefix: targetLangPrefix,
                             keystrokeOnly: false,
-                            wordsAhead: 0
+                            wordsAhead: 0,
+                            charsAfter: charsAfter,
+                            typedMark: typedMark
                         )
                         ambiguityStack.append(cand)
                         if ambiguityStack.count > ambiguityMax { _ = ambiguityStack.removeFirst() }
@@ -1901,7 +2013,7 @@ final class AppCoordinator: NSObject {
             }
         }
 
-        pushBlindAmbiguity(original: original, converted: converted, targetLangPrefix: targetLangPrefix, charsAfter: charsAfter)
+        pushBlindAmbiguity(original: original, converted: converted, targetLangPrefix: targetLangPrefix, charsAfter: charsAfter, typedMark: typedMark)
     }
 
     // Apply most recent candidate; try AX (precise), else keystroke fallback
@@ -1957,6 +2069,10 @@ final class AppCoordinator: NSObject {
                         after: cand.after,
                         restoreLangPrefix: oppositeLanguagePrefix(cand.targetLangPrefix)
                     )
+                    if let steps = keystrokeStepsBack(wordsAhead: 0, charsAfter: cand.charsAfter, typedMark: cand.typedMark) {
+                        lastCorrectionUndo?.charsAfter = steps
+                        lastCorrectionUndo?.typedMark = typedChars
+                    }
                     playSwitchSound(); menuBar.updateStatusTitleAndColor()
                 } else {
                     // The word is still selected — type over it (works where AX
@@ -2090,7 +2206,8 @@ final class AppCoordinator: NSObject {
             targetLangPrefix: undo.restoreLangPrefix,
             keystrokeOnly: true,
             wordsAhead: undo.wordsAhead,
-            charsAfter: undo.charsAfter
+            charsAfter: undo.charsAfter,
+            typedMark: undo.typedMark
         )
         fallbackNavigateAndReplace(cand, recordUndo: false)
     }
@@ -2103,18 +2220,26 @@ final class AppCoordinator: NSObject {
                     original: cand.original,
                     corrected: cand.converted,
                     restoreLangPrefix: oppositeLanguagePrefix(cand.targetLangPrefix),
-                    wordsAhead: cand.wordsAhead
+                    wordsAhead: cand.wordsAhead,
+                    typedMark: typedChars
                 )
             }
             return
         }
         #endif
-        guard isReachable(wordsAhead: cand.wordsAhead, keystrokeOnly: true) else {
-            dlog("[NAVREP] \(cand.original) is \(cand.wordsAhead) words back; too far to reach with keystrokes")
+        guard keystrokeStepsBack(wordsAhead: cand.wordsAhead, charsAfter: cand.charsAfter, typedMark: cand.typedMark) != nil else {
+            dlog("[NAVREP] \(cand.original) is out of reach for keystrokes (words ahead \(cand.wordsAhead))")
             NSSound.beep()
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Timing.navReplace) { self.afterModifiersReleased {
+            // Counted now: keys typed while we waited moved the caret too.
+            guard let stepsBack = self.keystrokeStepsBack(wordsAhead: cand.wordsAhead, charsAfter: cand.charsAfter,
+                                                          typedMark: cand.typedMark) else {
+                self.dlog("[NAVREP] \(cand.original) went out of reach")
+                return NSSound.beep()
+            }
+            let mark = self.typedChars
             let curID = self.layoutManager.currentInputSourceID()
             let targetID = self.layoutID(forLanguagePrefix: cand.targetLangPrefix) ?? self.otherLayoutID()
             self.dlog("[NAVREP] start synth=\(self.isSynthesizing) curID=\(curID) targetID=\(targetID) buffer=\(self.wordParser.buffer)")
@@ -2125,7 +2250,7 @@ final class AppCoordinator: NSObject {
             // it, then erase it a character at a time. Selecting it instead
             // lets Word's smart cut / word selection take the neighbouring
             // space, and Pages mangled text typed over a selection.
-            for _ in 0..<cand.charsAfter { self.tapKey(.leftArrow) }
+            for _ in 0..<stepsBack { self.tapKey(.leftArrow) }
             self.sendBackspace(times: cand.original.count)
 
             // Switch to target layout and type converted word
@@ -2138,11 +2263,12 @@ final class AppCoordinator: NSObject {
                         corrected: cand.converted,
                         restoreLangPrefix: self.oppositeLanguagePrefix(cand.targetLangPrefix),
                         wordsAhead: cand.wordsAhead,
-                        charsAfter: cand.charsAfter
+                        charsAfter: stepsBack,
+                        typedMark: mark
                     )
                 }
                 // Return caret to where it was
-                for _ in 0..<cand.charsAfter { self.tapKey(.rightArrow) }
+                for _ in 0..<stepsBack { self.tapKey(.rightArrow) }
                 self.menuBar.updateStatusTitleAndColor()
                 self.playSwitchSound()
                 self.isSynthesizing = false
@@ -2246,10 +2372,13 @@ extension AppCoordinator {
             wordRange = r
             searchEnd = r.lowerBound
         }
+        // It may also end with punctuation that came with the word ("дякую,").
+        let tail = undo.corrected.reversed().prefix { !$0.isLetter }.count
         guard let wr = wordRange,
-              let start = testDocumentText.index(wr.upperBound, offsetBy: -undo.corrected.count,
+              let end = testDocumentText.index(wr.upperBound, offsetBy: tail, limitedBy: testDocumentText.endIndex),
+              let start = testDocumentText.index(end, offsetBy: -undo.corrected.count,
                                                  limitedBy: testDocumentText.startIndex) else { return false }
-        let range = start..<wr.upperBound
+        let range = start..<end
         guard String(testDocumentText[range]) == undo.corrected else { return false }
         testDocumentText.replaceSubrange(range, with: undo.original)
         return true
@@ -2263,7 +2392,7 @@ extension AppCoordinator {
             before: "", after: "",
             when: CFAbsoluteTimeGetCurrent(),
             targetLangPrefix: targetLangPrefix,
-            keystrokeOnly: true, wordsAhead: wordsAhead
+            keystrokeOnly: true, wordsAhead: wordsAhead, typedMark: typedChars
         )
         ambiguityStack.append(cand)
     }
@@ -2283,7 +2412,8 @@ extension AppCoordinator {
                     original: cand.original,
                     corrected: cand.converted,
                     restoreLangPrefix: oppositeLanguagePrefix(cand.targetLangPrefix),
-                    wordsAhead: cand.wordsAhead
+                    wordsAhead: cand.wordsAhead,
+                    typedMark: typedChars
                 )
             }
             return
@@ -2294,7 +2424,8 @@ extension AppCoordinator {
                     original: cand.original,
                     corrected: cand.converted,
                     restoreLangPrefix: oppositeLanguagePrefix(cand.targetLangPrefix),
-                    wordsAhead: cand.wordsAhead
+                    wordsAhead: cand.wordsAhead,
+                    typedMark: typedChars
                 )
             }
             return
@@ -2309,7 +2440,8 @@ extension AppCoordinator {
 
     /// Seed a blind correction-undo for tests.
     func testRememberBlindUndo(original: String, corrected: String, restoreLangPrefix: String, wordsAhead: Int = 0) {
-        rememberBlindUndo(original: original, corrected: corrected, restoreLangPrefix: restoreLangPrefix, wordsAhead: wordsAhead)
+        rememberBlindUndo(original: original, corrected: corrected, restoreLangPrefix: restoreLangPrefix, wordsAhead: wordsAhead,
+                          typedMark: typedChars)
     }
 
     func testCapturedText() -> String { testDocumentText }

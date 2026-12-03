@@ -69,11 +69,14 @@ struct LayoutDecider {
     ///   - source: the script it was typed in.
     func decide(_ word: String, typedIn source: Script) -> Decision {
         // "ПЕрших" / "GHbdsn": decide on the intended spelling. If the layout
-        // was right, only the capitals need fixing.
-        if fixesTwoInitialCapitals(), let fixed = Self.fixingTwoInitialCapitals(word) {
+        // was right, only the capitals need fixing — and only into a word we
+        // know: "OAuth", "CMake", "MBps" are meant that way. The user's own
+        // words (learned from an undo) stay as typed.
+        if fixesTwoInitialCapitals(), !isUserWord(word, source), let fixed = Self.fixingTwoInitialCapitals(word) {
             switch layoutDecision(fixed, typedIn: source) {
             case .convert(let converted): return .convert(converted)
-            case .keep, .ambiguous, .fixCase: return .fixCase(fixed)
+            case .keep, .ambiguous, .fixCase:
+                if knows(fixed, in: source) { return .fixCase(fixed) }
             }
         }
         return layoutDecision(word, typedIn: source)

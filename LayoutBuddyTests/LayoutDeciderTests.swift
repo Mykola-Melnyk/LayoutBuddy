@@ -95,6 +95,18 @@ final class LayoutDeciderTests: XCTestCase {
         XCTAssertEqual(decider.decide("IDs", typedIn: .latin), .keep)
     }
 
+    func testTwoInitialCapitalsOnlyFixKnownWords() {
+        for word in ["OAuth", "CMake", "VMware", "IPython", "IPsec", "DBus", "MBps", "GBps", "KBps"] {
+            XCTAssertEqual(decider.decide(word, typedIn: .latin), .keep, word)
+        }
+    }
+
+    func testTwoInitialCapitalsRespectTheUserDictionary() {
+        var decider = LayoutDecider()
+        decider.isUserWord = { word, script in word == "THese" && script == .latin }
+        XCTAssertEqual(decider.decide("THese", typedIn: .latin), .keep)
+    }
+
     func testTwoInitialCapitalsCanBeTurnedOff() {
         var decider = LayoutDecider()
         decider.fixesTwoInitialCapitals = { false }

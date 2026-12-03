@@ -45,7 +45,7 @@ enum KeyMapBuilder {
             guard let layout = buffer.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return -1 }
             return UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown),
                                   shift ? UInt32(shiftKey >> 8) : 0, UInt32(LMGetKbdType()),
-                                  OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeyState,
+                                  OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKeyState,
                                   chars.count, &length, &chars)
         }
         guard status == noErr, length == 1 else { return nil }
