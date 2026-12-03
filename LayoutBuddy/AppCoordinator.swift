@@ -173,7 +173,10 @@ final class AppCoordinator: NSObject {
         /// Poll interval while waiting for a layout switch to take effect.
         static let layoutSettle = 0.05
         /// Wait for ⌘C to populate the pasteboard before reading it.
-        static let clipboardCopy = 0.12
+        static let clipboardPoll = 0.03
+        static let clipboardSettle = 0.15       // quiet time after ⌘C's write
+        static let clipboardMaxWait = 1.0       // give up waiting for ⌘C
+        static let clipboardGuard = 0.6         // undo late re-writes for this long
         /// Delay before keystroke-navigation-based replacement.
         static let navReplace = 0.1
         /// Delay before the convert hotkey acts, so the boundary key lands first.
@@ -1053,13 +1056,8 @@ final class AppCoordinator: NSObject {
     /// Without Accessibility: copy the selection, then type the result over it.
     private func convertSelectionByCopying() {
         isSynthesizing = true
-        let pb = NSPasteboard.general
-        let snapshot = PasteboardSnapshot(from: pb)
-        pb.clearContents()
-        tapKeyWithFlags(CGKeyCode(kVK_ANSI_C), flags: .maskCommand)
-        DispatchQueue.main.asyncAfter(deadline: .now() + Timing.clipboardCopy) {
-            let selected = pb.string(forType: .string) ?? ""
-            snapshot.restore(to: pb)
+        copySelectionKeepingClipboard { copied in
+            let selected = copied ?? ""
             guard let flip = KeyboardLayoutConverter.flipLayout(of: selected) else {
                 self.isSynthesizing = false
                 self.dlog("[SELECTION] nothing selected")
@@ -1074,6 +1072,56 @@ final class AppCoordinator: NSObject {
                 self.isSynthesizing = false
             }
         }
+    }
+
+    /// Copies the selection with ⌘C and hands over its text, then puts the
+    /// user's clipboard back. Word writes the copy late, and sometimes twice
+    /// (a second write ~100 ms after the first), so: wait for the first
+    /// write, wait until the clipboard has been quiet for a while, read and
+    /// restore — and for a short time afterwards, undo any further write of
+    /// the same copy.
+    private func copySelectionKeepingClipboard(_ done: @escaping (String?) -> Void) {
+        let pb = NSPasteboard.general
+        let snapshot = PasteboardSnapshot(from: pb)
+        pb.clearContents()
+        var lastCount = pb.changeCount
+        tapKeyWithFlags(CGKeyCode(kVK_ANSI_C), flags: .maskCommand)
+        let poll = Timing.clipboardPoll
+        let quietTicks = Int((Timing.clipboardSettle / poll).rounded())
+        let maxTicks = Int((Timing.clipboardMaxWait / poll).rounded())
+        let guardTicks = Int((Timing.clipboardGuard / poll).rounded())
+
+        func finish() {
+            let text = pb.string(forType: .string)
+            snapshot.restore(to: pb)
+            guardRestore(copied: text, restoredCount: pb.changeCount, ticksLeft: guardTicks)
+            done(text)
+        }
+        // After restoring: a late write of the same copy is put back too.
+        func guardRestore(copied: String?, restoredCount: Int, ticksLeft: Int) {
+            guard ticksLeft > 0 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + poll) {
+                var count = restoredCount
+                if pb.changeCount != restoredCount {
+                    guard pb.string(forType: .string) == copied else { return }   // the user copied something
+                    self.dlog("[CLIPBOARD] late write of the copy undone")
+                    snapshot.restore(to: pb)
+                    count = pb.changeCount
+                }
+                guardRestore(copied: copied, restoredCount: count, ticksLeft: ticksLeft - 1)
+            }
+        }
+        func wait(tick: Int, written: Bool, quiet: Int) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + poll) {
+                let changed = pb.changeCount != lastCount
+                lastCount = pb.changeCount
+                let nowWritten = written || changed
+                let nowQuiet = changed ? 0 : quiet + 1
+                if tick >= maxTicks || (nowWritten && nowQuiet >= quietTicks) { return finish() }
+                wait(tick: tick + 1, written: nowWritten, quiet: nowQuiet)
+            }
+        }
+        wait(tick: 0, written: false, quiet: 0)
     }
 
     /// Carry on typing in the language the selection was converted to.
@@ -1226,13 +1274,8 @@ final class AppCoordinator: NSObject {
             self.isSynthesizing = true
             self.optLeft()
             self.shiftOptRight()
-            let pb = NSPasteboard.general
-            let clipboardSnapshot = PasteboardSnapshot(from: pb)
-            pb.clearContents()
-            self.tapKeyWithFlags(CGKeyCode(kVK_ANSI_C), flags: .maskCommand)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Timing.clipboardCopy) {
-                let original = pb.string(forType: .string) ?? ""
-                clipboardSnapshot.restore(to: pb)
+            self.copySelectionKeepingClipboard { copied in
+                let original = copied ?? ""
                 guard !original.isEmpty else { self.isSynthesizing = false; self.playSwitchSound(); return }
                 let converted = self.convert(original, from: curLangPrefix, to: targetLangPrefix)
                 // Type over the current selection (deleting it first lets
