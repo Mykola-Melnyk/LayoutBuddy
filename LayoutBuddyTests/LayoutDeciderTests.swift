@@ -63,6 +63,21 @@ final class LayoutDeciderTests: XCTestCase {
         XCTAssertEqual(decider.decide("D", typedIn: .latin), .ambiguous("В"))
     }
 
+    // Punctuation inside a Latin word isn't English, but domains, file names
+    // and code aren't Ukrainian either — only real Ukrainian words convert.
+    func testDomainsFileNamesAndCodeAreNotConverted() {
+        for word in ["gmail.com", "google.com", "ukr.net", "file.txt", "index.html", "e.g", "i.e", "arr[i]", "a.m"] {
+            XCTAssertEqual(decider.decide(word, typedIn: .latin), .keep, word)
+        }
+    }
+
+    func testUkrainianWordsWithPunctuationKeysStillConvert() {
+        for word in ["люди", "сюди", "охоче", "будь", "жовтий", "їжа", "хліб", "заходи", "дякую", "тюрма", "вежа"] {
+            let typed = KeyboardLayoutConverter.convert(word, from: .cyrillic, to: .latin)
+            XCTAssertEqual(decider.decide(typed, typedIn: .latin), .convert(word), typed)
+        }
+    }
+
     func testTwoInitialCapitalsAreFixedInTheRightLayout() {
         XCTAssertEqual(decider.decide("ПЕрших", typedIn: .cyrillic), .fixCase("Перших"))
         XCTAssertEqual(decider.decide("THese", typedIn: .latin), .fixCase("These"))

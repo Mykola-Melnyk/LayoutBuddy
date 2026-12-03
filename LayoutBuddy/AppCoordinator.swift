@@ -882,6 +882,13 @@ final class AppCoordinator: NSObject {
                 }
                 newBoundary = nil
             }
+            // An address typed on the Ukrainian layout: its "@" came out as a
+            // quote and is "@" again now — the rest up to the next space is the
+            // domain, typed in Latin, and must be left alone like any address.
+            if boundary.map({ convertedBoundary($0, from: source) }) == "@" {
+                inEmail = true
+                wordParser.clear()
+            }
             replaceLastWord(original: original, with: replacement, restoreLangPrefix: curLangPrefix, targetLangPrefix: otherLangPrefix,
                             keepFollowingBoundary: keepBoundary, boundary: newBoundary,
                             deleteCountOverride: original.count, trailing: trailingTyped,

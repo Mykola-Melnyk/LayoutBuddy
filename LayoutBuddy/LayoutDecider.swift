@@ -101,7 +101,12 @@ struct LayoutDecider {
         if isUserWord(word, source) { return knows(converted, in: target) ? .ambiguous(converted) : .keep }
 
         if source == .latin, word.contains(where: Self.isUkrainianLetterKey) {
-            return converted.unicodeScalars.allSatisfy(Self.isCyrillicLetterOrApostrophe) ? .convert(converted) : .keep
+            // Punctuation inside a Latin word rules out English — but domains,
+            // file names and code ("gmail.com", "e.g", "arr[i]") aren't
+            // Ukrainian either. Convert only to something that reads as one.
+            guard converted.unicodeScalars.allSatisfy(Self.isCyrillicLetterOrApostrophe) else { return .keep }
+            if knows(converted, in: target) { return .convert(converted) }
+            return gain(word, from: source, to: converted, in: target) >= minimumGain ? .convert(converted) : .keep
         }
 
         switch (knows(word, in: source), knows(converted, in: target)) {

@@ -573,6 +573,22 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertFalse(dict.contains("the", languagePrefix: "en"))
     }
 
+    // An address typed on the Ukrainian layout: "ьнлщдф" + the quote that
+    // sits where "@" is becomes "mykola@", and the domain typed after the
+    // layout switch is left alone (it used to become "пьфшдюсщь").
+    func testEmailTypedOnTheUkrainianLayoutKeepsItsDomain() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = false
+        try type("ьнлщдф", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: "\""))
+        XCTAssertEqual(app.testCapturedText(), "mykola@")
+
+        app.testLatinLayoutOverride = true
+        try type("gmail.com", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "mykola@")
+    }
+
     func testPunctuationAfterAKeptWordStaysAsTyped() throws {
         let app = makeApp()
         try type("hello", into: app)
