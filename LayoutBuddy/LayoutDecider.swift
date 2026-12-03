@@ -51,6 +51,8 @@ struct LayoutDecider {
     /// layout ("lzre." is "дякую"). Prefer the letter reading when it yields a
     /// known word; otherwise treat them as punctuation and decide the core.
     func decide(token: String, typedIn source: Script) -> (core: String, trailing: String, decision: Decision) {
+        // A word the user keeps as typed (e.g. learned from an undo) is judged whole.
+        if isUserWord(token, source) { return (token, "", decide(token, typedIn: source)) }
         let core = String(token.reversed().drop(while: Self.trailingPunctuation.contains).reversed())
         let trailing = String(token.dropFirst(core.count))
         if !trailing.isEmpty, !core.isEmpty, source == .latin {
@@ -94,6 +96,9 @@ struct LayoutDecider {
 
         // getValue, iPhone, McDonald: identifiers and brands, not layout slips.
         if hasInnerCapital(word) { return .keep }
+
+        // The user's own words win over every rule below.
+        if isUserWord(word, source) { return knows(converted, in: target) ? .ambiguous(converted) : .keep }
 
         if source == .latin, word.contains(where: Self.isUkrainianLetterKey) {
             return converted.unicodeScalars.allSatisfy(Self.isCyrillicLetterOrApostrophe) ? .convert(converted) : .keep

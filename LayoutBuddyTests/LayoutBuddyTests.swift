@@ -527,6 +527,52 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.testCapturedText(), "Перших ")
     }
 
+    // Undoing an automatic correction keeps that word as typed from then on.
+    func testUndoingAnAutomaticCorrectionLearnsTheWord() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let dict = UserDictionary(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let prefs = LayoutPreferences(defaults: defaults)
+        let app = makeApp(preferences: prefs, dictionary: dict)
+
+        try type("csv", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "сім ")
+        let undo = try keyEvent(keyCode: prefs.undoCorrectionHotkey.keyCode,
+                                flags: CGEventFlags(rawValue: UInt64(prefs.undoCorrectionHotkey.modifiers.rawValue)))
+        _ = app.testHandleKeyEvent(type: .keyDown, event: undo)
+        XCTAssertEqual(app.testCapturedText(), "csv ")
+        XCTAssertTrue(dict.contains("csv", languagePrefix: "en"))
+
+        app.testDocumentText = ""
+        try type("csv", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "")   // left as typed this time
+    }
+
+    // A learned word with Ukrainian-letter keys ("lzre.") isn't forced through either.
+    func testLearnedWordBeatsTheLetterKeyRule() throws {
+        let dict = UserDictionary(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        dict.add("lzre.", to: [.english])
+        let app = makeApp(dictionary: dict)
+        app.testLatinLayoutOverride = true
+        try type("lzre.", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "")
+    }
+
+    // Undoing a fix the user asked for (ambiguous word) teaches nothing.
+    func testUndoingAManualFixLearnsNothing() throws {
+        let dict = UserDictionary(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let app = makeApp(dictionary: dict)
+        app.testDocumentText = "the "
+        app.testPushAmbiguity(original: "the", converted: "еру", targetLangPrefix: "uk", wordsAhead: 0)
+        app.testApplyMostRecentAmbiguitySynchronously()
+        app.testUndoLastCorrectionSynchronously()
+        XCTAssertFalse(dict.contains("the", languagePrefix: "en"))
+    }
+
     func testPunctuationAfterAKeptWordStaysAsTyped() throws {
         let app = makeApp()
         try type("hello", into: app)

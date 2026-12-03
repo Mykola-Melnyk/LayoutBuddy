@@ -198,6 +198,13 @@ final class AppCoordinator: NSObject {
         /// Blind undos only: characters typed after the corrected word (its
         /// boundary and trailing punctuation), which sit between it and the caret.
         var charsAfter: Int = 0
+        /// Set for automatic corrections: undoing one means the word was meant
+        /// as typed, so it goes into the user's dictionary for its language.
+        var learnOnUndo: LearnedWord? = nil
+    }
+    private struct LearnedWord {
+        let word: String
+        let language: UserDictionary.Language
     }
     private var lastCorrectionUndo: CorrectionUndo?
 
@@ -877,7 +884,8 @@ final class AppCoordinator: NSObject {
             }
             replaceLastWord(original: original, with: replacement, restoreLangPrefix: curLangPrefix, targetLangPrefix: otherLangPrefix,
                             keepFollowingBoundary: keepBoundary, boundary: newBoundary,
-                            deleteCountOverride: original.count, trailing: trailingTyped)
+                            deleteCountOverride: original.count, trailing: trailingTyped,
+                            learnOnUndo: UserDictionary.Language(rawValue: curLangPrefix).map { LearnedWord(word: core, language: $0) })
             playSwitchSound(); menuBar.updateStatusTitleAndColor()
             return true
         }
@@ -999,7 +1007,7 @@ final class AppCoordinator: NSObject {
 
         #if DEBUG
         if isRunningUnitTests || testSimulationMode {
-            if !testSimulateUndoOnTestText(undo) { NSSound.beep() }
+            if testSimulateUndoOnTestText(undo) { learn(from: undo) } else { NSSound.beep() }
             return
         }
         #endif
@@ -1007,8 +1015,14 @@ final class AppCoordinator: NSObject {
         // Prefer an exact-string AX replacement in the focused field (robust for
         // punctuation and blind undos); then the stored-range AX path; then keys.
         // Matching by text only identifies the word right before the caret.
-        if undo.wordsAhead <= 0, axUndoByText(undo) { return dlog("[UNDO] AX by text: \(undo.corrected) → \(undo.original)") }
-        if !undo.keystrokeOnly, applyAXUndo(undo) { return dlog("[UNDO] AX by range: \(undo.corrected) → \(undo.original)") }
+        if undo.wordsAhead <= 0, axUndoByText(undo) {
+            learn(from: undo)
+            return dlog("[UNDO] AX by text: \(undo.corrected) → \(undo.original)")
+        }
+        if !undo.keystrokeOnly, applyAXUndo(undo) {
+            learn(from: undo)
+            return dlog("[UNDO] AX by range: \(undo.corrected) → \(undo.original)")
+        }
         guard isReachable(wordsAhead: undo.wordsAhead, keystrokeOnly: true) else {
             dlog("[UNDO] \(undo.corrected) is \(undo.wordsAhead) words back; too far to reach with keystrokes")
             NSSound.beep()
@@ -1016,6 +1030,16 @@ final class AppCoordinator: NSObject {
         }
         dlog("[UNDO] keystrokes: \(undo.corrected) → \(undo.original) wordsAhead=\(undo.wordsAhead) charsAfter=\(undo.charsAfter)")
         fallbackNavigateAndUndo(undo)
+        learn(from: undo)
+    }
+
+    /// Undoing an automatic correction says the word was meant as typed:
+    /// remember it (visible in Settings → Dictionary) so it isn't converted
+    /// again — with both readings known it becomes ambiguous and stays put.
+    private func learn(from undo: CorrectionUndo) {
+        guard let learned = undo.learnOnUndo else { return }
+        let added = userDictionary.add(learned.word, to: [learned.language])
+        dlog("[LEARN] \(learned.word) → \(learned.language.rawValue) dictionary\(added.isEmpty ? " (already there)" : "")")
     }
 
     private func forceCorrectLastWord() {
@@ -1129,7 +1153,8 @@ final class AppCoordinator: NSObject {
                                   keepFollowingBoundary: Bool,
                                  boundary: UnicodeScalar? = nil,
                                  deleteCountOverride: Int? = nil,
-                                 trailing: String = "") {
+                                 trailing: String = "",
+                                 learnOnUndo: LearnedWord? = nil) {
         let deleteCount = deleteCountOverride ?? wordParser.buffer.count
         let initialUndoWordsAhead = (keepFollowingBoundary || boundary != nil) ? -1 : 0
         #if DEBUG
@@ -1141,6 +1166,7 @@ final class AppCoordinator: NSObject {
                 testDocumentText.unicodeScalars.append(s)
             }
             rememberBlindUndo(original: oldWord, corrected: newWord, restoreLangPrefix: restoreLangPrefix, wordsAhead: initialUndoWordsAhead)
+            lastCorrectionUndo?.learnOnUndo = learnOnUndo
             return
         }
         #endif
@@ -1160,6 +1186,7 @@ final class AppCoordinator: NSObject {
                                              restoreLangPrefix: restoreLangPrefix,
                                              boundaryToInsert: boundaryToInsert) {
                 self.dlog("[REPLACE] AX edit applied: \(oldWord + trailing) → \(newWord + trailing)")
+                self.lastCorrectionUndo?.learnOnUndo = learnOnUndo
                 // The text edit needed no layout switch; switch only so the user
                 // continues typing in the target layout (UX).
                 let switchTo = self.layoutID(forLanguagePrefix: targetLangPrefix) ?? self.otherLayoutID()
@@ -1175,6 +1202,7 @@ final class AppCoordinator: NSObject {
                                                  restoreLangPrefix: restoreLangPrefix,
                                                  boundaryToInsert: boundaryToInsert) {
                     self.dlog("[REPLACE] AX edit applied on retry: \(oldWord) → \(newWord)")
+                    self.lastCorrectionUndo?.learnOnUndo = learnOnUndo
                     self.isSynthesizing = false
                     let switchTo = self.layoutID(forLanguagePrefix: targetLangPrefix) ?? self.otherLayoutID()
                     self.ensureSwitch(to: switchTo) { self.menuBar.updateStatusTitleAndColor() }
@@ -1199,6 +1227,7 @@ final class AppCoordinator: NSObject {
                     // punctuation that follow the word.
                     self.rememberBlindUndo(original: oldWord, corrected: newWord, restoreLangPrefix: restoreLangPrefix,
                                            charsAfter: trailing.count + (typedBoundary ? 1 : 0))
+                    self.lastCorrectionUndo?.learnOnUndo = learnOnUndo
                     if keepFollowingBoundary { self.tapKey(.rightArrow) }
                     self.menuBar.updateStatusTitleAndColor()
                     self.isSynthesizing = false
