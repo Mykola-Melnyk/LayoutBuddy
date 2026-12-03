@@ -519,6 +519,14 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.testCapturedText(), "hello?")
     }
 
+    func testTwoInitialCapitalsAreFixedWithoutAConversion() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = false
+        try type("ПЕрших", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "Перших ")
+    }
+
     func testPunctuationAfterAKeptWordStaysAsTyped() throws {
         let app = makeApp()
         try type("hello", into: app)

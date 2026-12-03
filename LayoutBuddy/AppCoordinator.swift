@@ -219,9 +219,13 @@ final class AppCoordinator: NSObject {
          userDictionary: UserDictionary = UserDictionary()) {
         self.preferences = preferences
         self.userDictionary = userDictionary
-        self.decider = LayoutDecider(isUserWord: { [userDictionary] word, script in
-            userDictionary.contains(word, languagePrefix: script.languagePrefix)
-        })
+        self.decider = LayoutDecider(
+            isUserWord: { [userDictionary] word, script in
+                userDictionary.contains(word, languagePrefix: script.languagePrefix)
+            },
+            fixesTwoInitialCapitals: {
+                UserDefaults.standard.object(forKey: LayoutPreferences.fixTwoInitialCapitalsKey) as? Bool ?? true
+            })
         self.layoutManager = KeyboardLayoutManager(preferences: preferences)
         self.menuBar = MenuBarController(layoutManager: layoutManager, preferences: preferences)
         super.init()
@@ -842,6 +846,14 @@ final class AppCoordinator: NSObject {
         switch decision {
         case .keep:
             return false
+        case .fixCase(let fixed):
+            // Same layout, so no layout switch and the boundary stays as typed.
+            replaceLastWord(original: core, with: fixed, restoreLangPrefix: curLangPrefix, targetLangPrefix: curLangPrefix,
+                            keepFollowingBoundary: keepFollowingBoundary,
+                            boundary: keepFollowingBoundary ? nil : boundary,
+                            deleteCountOverride: core.count, trailing: trailing)
+            playSwitchSound()
+            return true
         case .ambiguous(let converted):
             // The boundary (and any trailing punctuation) follows the word.
             captureAmbiguityLater(original: core, converted: converted, targetLangPrefix: otherLangPrefix,

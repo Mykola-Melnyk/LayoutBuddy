@@ -37,6 +37,12 @@ final class LayoutPreferences {
                                                      available: manager.listSelectableKeyboardLayouts())
     }
 
+    // MARK: - Options
+
+    /// UserDefaults key of the "fix two capitals at the start of a word"
+    /// toggle (default on), shared by Settings and the decider.
+    static let fixTwoInitialCapitalsKey = "FixTwoInitialCapitals"
+
     // MARK: - Hotkeys
     private let kToggleHotkeyKey = "ToggleConversionHotkey"
     private let kConvertHotkeyKey = "ConvertLastHotkey"

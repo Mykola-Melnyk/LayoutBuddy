@@ -92,11 +92,14 @@ private struct DictionaryColumn: View {
 
 private struct GeneralSettingsView: View {
     @AppStorage("PlaySoundAtLayoutConversion") private var playSoundAtConversion = true
+    @AppStorage(LayoutPreferences.fixTwoInitialCapitalsKey) private var fixTwoInitialCapitals = true
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
         VStack(alignment: .leading) {
             Toggle("Play sound at layout conversion", isOn: $playSoundAtConversion)
+                .toggleStyle(.checkbox)
+            Toggle("Fix two capitals at the start of a word (ПЕрших → Перших)", isOn: $fixTwoInitialCapitals)
                 .toggleStyle(.checkbox)
             Toggle("Launch LayoutBuddy at login", isOn: $launchAtLogin)
                 .toggleStyle(.checkbox)

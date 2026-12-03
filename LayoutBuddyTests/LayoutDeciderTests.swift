@@ -63,6 +63,29 @@ final class LayoutDeciderTests: XCTestCase {
         XCTAssertEqual(decider.decide("D", typedIn: .latin), .ambiguous("В"))
     }
 
+    func testTwoInitialCapitalsAreFixedInTheRightLayout() {
+        XCTAssertEqual(decider.decide("ПЕрших", typedIn: .cyrillic), .fixCase("Перших"))
+        XCTAssertEqual(decider.decide("THese", typedIn: .latin), .fixCase("These"))
+    }
+
+    func testTwoInitialCapitalsDoNotBlockConversion() {
+        // Used to be skipped as an "identifier" because of the inner capital.
+        XCTAssertEqual(decider.decide("GHbdsn", typedIn: .latin), .convert("Привіт"))
+    }
+
+    func testTwoInitialCapitalsLeaveAcronymsAlone() {
+        for word in ["IDs", "PCs", "URLs", "iPhone", "macOS", "USA", "ID"] {
+            XCTAssertNil(LayoutDecider.fixingTwoInitialCapitals(word), word)
+        }
+        XCTAssertEqual(decider.decide("IDs", typedIn: .latin), .keep)
+    }
+
+    func testTwoInitialCapitalsCanBeTurnedOff() {
+        var decider = LayoutDecider()
+        decider.fixesTwoInitialCapitals = { false }
+        XCTAssertEqual(decider.decide("ПЕрших", typedIn: .cyrillic), .keep)
+    }
+
     /// The decider runs inside the event tap: it must stay far below the
     /// time it takes to type a key.
     func testDecisionIsFastEnoughForTheEventTap() {

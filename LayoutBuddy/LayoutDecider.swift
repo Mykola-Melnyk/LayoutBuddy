@@ -13,12 +13,17 @@ struct LayoutDecider {
         case convert(String)
         /// Both readings are plausible: leave it, but let the hotkey fix it.
         case ambiguous(String)
+        /// Right layout, but Shift was held a letter too long ("ПЕрших"):
+        /// replace with this spelling and keep the layout.
+        case fixCase(String)
     }
 
     var english: LanguageModel = .english
     var ukrainian: LanguageModel = .ukrainian
     /// The user's own word lists, which count as known words.
     var isUserWord: (String, Script) -> Bool = { _, _ in false }
+    /// Whether to fix two capitals at the start of a word (a Settings toggle).
+    var fixesTwoInitialCapitals: () -> Bool = { true }
     /// How much more language-like (mean log-probability per letter) the
     /// converted word must be before an unknown word is converted. Calibrated
     /// with `ReplayCorpusTests`: at 1.0, 0.02% of correctly typed unseen words
@@ -61,6 +66,28 @@ struct LayoutDecider {
     ///   - word: the typed word, trailing punctuation already removed.
     ///   - source: the script it was typed in.
     func decide(_ word: String, typedIn source: Script) -> Decision {
+        // "ПЕрших" / "GHbdsn": decide on the intended spelling. If the layout
+        // was right, only the capitals need fixing.
+        if fixesTwoInitialCapitals(), let fixed = Self.fixingTwoInitialCapitals(word) {
+            switch layoutDecision(fixed, typedIn: source) {
+            case .convert(let converted): return .convert(converted)
+            case .keep, .ambiguous, .fixCase: return .fixCase(fixed)
+            }
+        }
+        return layoutDecision(word, typedIn: source)
+    }
+
+    /// "ПЕрших" → "Перших": the first two letters capital and at least two
+    /// lowercase letters after them, so "IDs", "PCs" and "URLs" stay as typed.
+    static func fixingTwoInitialCapitals(_ word: String) -> String? {
+        let chars = Array(word)
+        guard chars.count >= 4, chars[0].isLetter, chars[0].isUppercase, chars[1].isLetter, chars[1].isUppercase else { return nil }
+        let rest = chars.dropFirst(2)
+        guard !rest.contains(where: \.isUppercase), rest.filter(\.isLowercase).count >= 2 else { return nil }
+        return String(chars[0]) + chars[1].lowercased() + String(rest)
+    }
+
+    private func layoutDecision(_ word: String, typedIn source: Script) -> Decision {
         let target: Script = source == .latin ? .cyrillic : .latin
         let converted = KeyboardLayoutConverter.convert(word, from: source, to: target)
         guard !word.isEmpty, !converted.isEmpty, converted != word else { return .keep }
