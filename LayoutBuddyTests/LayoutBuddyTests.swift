@@ -44,11 +44,36 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.convert(cyr, from: "uk", to: "en"), typed)
     }
 
-    func testGheWithUpturnKeyMapping() {
+    // Ukrainian-PC (as macOS ships it): ґ is on the backtick key and the
+    // apostrophe ʼ on the backslash key.
+    func testGheAndApostropheKeyMapping() {
         let app = makeApp()
 
-        XCTAssertEqual(app.convert("\\", from: "en", to: "uk"), "ґ")
-        XCTAssertEqual(app.convert("ґ", from: "uk", to: "en"), "\\")
+        XCTAssertEqual(app.convert("`", from: "en", to: "uk"), "ґ")
+        XCTAssertEqual(app.convert("ґ", from: "uk", to: "en"), "`")
+        XCTAssertEqual(app.convert("g\\znm", from: "en", to: "uk"), "пʼять")
+        XCTAssertEqual(app.convert("п’ять", from: "uk", to: "en"), "g\\znm")   // typographic apostrophe too
+    }
+
+    func testShiftedPunctuationMapsToTheSameKey() {
+        let app = makeApp()
+
+        XCTAssertEqual(app.convert("?", from: "en", to: "uk"), ",")
+        XCTAssertEqual(app.convert("/", from: "en", to: "uk"), ".")
+        XCTAssertEqual(app.convert("&$^#@", from: "en", to: "uk"), "?;:№\"")
+        XCTAssertEqual(app.convert(",", from: "uk", to: "en"), "?")
+        XCTAssertEqual(app.convert("{Ghbdsn}", from: "en", to: "uk"), "ХПривітЇ")
+    }
+
+    // The table read from the installed layouts matches the built-in one.
+    func testKeyMapReadFromInstalledLayoutsMatchesBuiltIn() throws {
+        guard let map = KeyMapBuilder.keyMap(latinLayoutID: "com.apple.keylayout.ABC",
+                                             cyrillicLayoutID: "com.apple.keylayout.Ukrainian-PC") else {
+            throw XCTSkip("ABC / Ukrainian-PC layouts not installed")
+        }
+        let builtIn = KeyboardLayoutConverter.KeyMap.ukrainianPC
+        XCTAssertEqual(map.latinToCyrillic, builtIn.latinToCyrillic)
+        XCTAssertEqual(map.latinLetterKeys, builtIn.latinLetterKeys)
     }
 
     func testUnmappedCharactersPassThroughUnchanged() {
@@ -474,6 +499,33 @@ final class LayoutBuddyTests: XCTestCase {
 
         _ = app.testHandleKeyEvent(type: .keyDown, event: event)
         XCTAssertTrue(app.testConversionOn)
+    }
+
+    // "lzre.?" typed on ABC is "дякую," on Ukrainian-PC: the key that ended
+    // the word converts with it.
+    func testPunctuationAfterAConvertedWordConvertsToo() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = true   // "." is the ю key only on the Latin layout
+        try type("lzre.", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: "?"))
+        XCTAssertEqual(app.testCapturedText(), "дякую,")
+    }
+
+    func testPunctuationAfterAConvertedEnglishWordConvertsToo() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = false  // typing Cyrillic: the Ukrainian layout is live
+        try type("руддщ", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: ","))
+        XCTAssertEqual(app.testCapturedText(), "hello?")
+    }
+
+    func testPunctuationAfterAKeptWordStaysAsTyped() throws {
+        let app = makeApp()
+        try type("hello", into: app)
+        let question = try keyEvent(character: "?")
+        let returned = app.testHandleKeyEvent(type: .keyDown, event: question)?.takeUnretainedValue()
+        XCTAssertTrue(returned === question)
+        XCTAssertEqual(app.testCapturedText(), "")
     }
 
     func testUAWordFollowedByExclamationConvertsAndKeepsPunctuation() throws {

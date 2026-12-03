@@ -10,9 +10,10 @@ final class WordParser {
 
     // MARK: - Parsing helpers
 
-    private let letterLikePunctScalars = Set("[];',.".unicodeScalars)
+    /// Latin punctuation keys that type a Ukrainian letter on the user's
+    /// Cyrillic layout (`[ ] ; ' , .` and more — see `KeyboardLayoutConverter`).
     func isMappedLatinPunctuation(_ s: UnicodeScalar) -> Bool {
-        letterLikePunctScalars.contains(s)
+        KeyboardLayoutConverter.isLatinLetterKey(Character(s))
     }
 
     private let trailingMappedScalars = Set(".,;".unicodeScalars)

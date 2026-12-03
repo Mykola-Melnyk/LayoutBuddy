@@ -26,9 +26,14 @@ struct LayoutDecider {
     /// jargon like "lgtm".
     var minimumGain: Double = 1.0
 
-    /// Keys that type punctuation on the Latin layout but letters (х ї ж б ю)
-    /// on the Ukrainian one. Inside a Latin word they can't be English.
-    private static let ukrainianLetterKeys = Set<Character>("[];,.")
+    /// Keys that type punctuation on the Latin layout but frequent letters
+    /// (х ї ж б ю) on the Ukrainian one. Inside a Latin word they can't be
+    /// English, so the word converts outright. The backtick and backslash
+    /// (ґ and the apostrophe on Ukrainian-PC) also belong to the word but are
+    /// left to the usual checks: they turn up in code and Markdown.
+    private static func isUkrainianLetterKey(_ c: Character) -> Bool {
+        "[];,.".contains(c) && KeyboardLayoutConverter.isLatinLetterKey(c)
+    }
     private static let trailingPunctuation = Set<Character>(".,;")
     private static let contractionSuffixes: Set<String> = ["'s", "'t", "'re", "'ve", "'ll", "'d", "'m"]
     private static let singleLetterWords: [Script: Set<String>] = [
@@ -63,8 +68,8 @@ struct LayoutDecider {
         // getValue, iPhone, McDonald: identifiers and brands, not layout slips.
         if hasInnerCapital(word) { return .keep }
 
-        if source == .latin, word.contains(where: Self.ukrainianLetterKeys.contains) {
-            return converted.unicodeScalars.allSatisfy(Self.isCyrillicLetter) ? .convert(converted) : .keep
+        if source == .latin, word.contains(where: Self.isUkrainianLetterKey) {
+            return converted.unicodeScalars.allSatisfy(Self.isCyrillicLetterOrApostrophe) ? .convert(converted) : .keep
         }
 
         switch (knows(word, in: source), knows(converted, in: target)) {
@@ -122,7 +127,7 @@ struct LayoutDecider {
         return letters.count >= 2 && letters.allSatisfy(\.isUppercase)
     }
 
-    private static func isCyrillicLetter(_ s: UnicodeScalar) -> Bool {
-        (0x0400...0x04FF).contains(s.value)
+    private static func isCyrillicLetterOrApostrophe(_ s: UnicodeScalar) -> Bool {
+        (0x0400...0x04FF).contains(s.value) || "ʼ’'".unicodeScalars.contains(s)
     }
 }

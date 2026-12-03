@@ -117,6 +117,9 @@ final class AppCoordinator: NSObject {
 
     // Captured document text during tests
     var testDocumentText: String = ""
+    /// Tests: pretend the live layout is (or isn't) Latin, instead of
+    /// depending on whichever layout the Mac happens to have selected.
+    var testLatinLayoutOverride: Bool?
 
     // Word tracking
     private var wordParser = WordParser()
@@ -175,6 +178,8 @@ final class AppCoordinator: NSObject {
         static let convertHotkey = 0.1
         /// Re-check delay when saving a tie candidate after a boundary.
         static let captureTie = 0.05
+        /// Second look at a field whose app updates its accessibility text late.
+        static let fieldCatchUp = 0.15
         /// Gap after each synthetic key event, in microseconds.
         static let syntheticKeyGap: useconds_t = 5_000
     }
@@ -229,6 +234,7 @@ final class AppCoordinator: NSObject {
             if self.preferences.secondaryID == self.preferences.primaryID {
                 self.preferences.secondaryID = self.preferences.autoDetectSecondaryID()
             }
+            self.refreshKeyMap()
             self.playSwitchSound()
             self.menuBar.rebuildMenu()
             self.menuBar.updateStatusTitleAndColor()
@@ -237,6 +243,7 @@ final class AppCoordinator: NSObject {
         menuBar.onSetAsSecondary = { [weak self] id in
             guard let self else { return }
             self.preferences.secondaryID = id
+            self.refreshKeyMap()
             self.playSwitchSound()
             self.menuBar.rebuildMenu()
             self.menuBar.updateStatusTitleAndColor()
@@ -291,6 +298,7 @@ final class AppCoordinator: NSObject {
             }
         }
         if let app = NSWorkspace.shared.frontmostApplication { requestAccessibilityTree(of: app) }
+        refreshKeyMap()
         // Right-click → Services → "Add to LayoutBuddy: …" on selected text.
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
@@ -339,6 +347,18 @@ final class AppCoordinator: NSObject {
         let element = AXUIElementCreateApplication(app.processIdentifier)
         let result = AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         dlog("[AX] AXManualAccessibility for \(app.bundleIdentifier ?? "?"): \(result == .success ? "on" : "unsupported (\(result.rawValue))")")
+    }
+
+    /// Reads the conversion table from the user's chosen layouts, so it
+    /// follows the keys they actually type on (`ґ`, the apostrophe and the
+    /// shifted punctuation differ between "Ukrainian" and "Ukrainian-PC").
+    private func refreshKeyMap() {
+        guard let latin = layoutID(forLanguagePrefix: "en"), let cyrillic = layoutID(forLanguagePrefix: "uk"),
+              let map = KeyMapBuilder.keyMap(latinLayoutID: latin, cyrillicLayoutID: cyrillic) else {
+            return dlog("[KEYMAP] keeping the built-in Ukrainian-PC table")
+        }
+        KeyboardLayoutConverter.current = map
+        dlog("[KEYMAP] \(latin) ⇄ \(cyrillic): \(map.latinToCyrillic.count) keys, letter keys \(String(map.latinLetterKeys.sorted()))")
     }
 
     // MARK: - Onboarding / permissions
@@ -650,7 +670,7 @@ final class AppCoordinator: NSObject {
             return Unmanaged.passUnretained(event)
         }
 
-        let currentIsLatin = isLayoutLatin(layoutManager.currentInputSourceID())
+        let currentIsLatin = testLatinLayoutOverride ?? isLayoutLatin(layoutManager.currentInputSourceID())
         if wordParser.isLatinLetter(scalar) || wordParser.isCyrillicLetter(scalar) || (currentIsLatin && wordParser.isMappedLatinPunctuation(scalar)) {
             dlog("[KEY] letters case buffer=\(wordParser.buffer) scalar=\(scalar)")
             if let first = wordParser.buffer.unicodeScalars.first {
@@ -798,7 +818,7 @@ final class AppCoordinator: NSObject {
         // field once, off the event tap, before deciding anything.
         if textBeforeWordUnknown {
             textBeforeWordUnknown = false
-            processIfWholeWordLater(wordParser.buffer, typedIn: source)
+            processIfWholeWordLater(wordParser.buffer, typedIn: source, boundary: boundary)
             return false
         }
 
@@ -828,34 +848,63 @@ final class AppCoordinator: NSObject {
                                   charsAfter: trailing.count + 1)
             return false
         case .convert(let converted):
-            replaceLastWord(original: core, with: converted, restoreLangPrefix: curLangPrefix, targetLangPrefix: otherLangPrefix,
-                            keepFollowingBoundary: keepFollowingBoundary, boundary: boundary,
-                            deleteCountOverride: core.count, trailing: trailing)
+            // The punctuation key that ended the word was typed in the wrong
+            // layout too: "lzre.?" is "дякую," — Shift+/ is a comma there.
+            var original = core, replacement = converted, trailingTyped = trailing
+            var keepBoundary = keepFollowingBoundary
+            var newBoundary = boundary.map { convertedBoundary($0, from: source) }
+            if keepFollowingBoundary {
+                if let typed = boundary, let mapped = newBoundary, mapped != typed {
+                    // It's already in the field: make it part of the edit.
+                    original = core + trailing + String(Character(typed))
+                    replacement = converted + trailing + String(Character(mapped))
+                    trailingTyped = ""
+                    keepBoundary = false
+                }
+                newBoundary = nil
+            }
+            replaceLastWord(original: original, with: replacement, restoreLangPrefix: curLangPrefix, targetLangPrefix: otherLangPrefix,
+                            keepFollowingBoundary: keepBoundary, boundary: newBoundary,
+                            deleteCountOverride: original.count, trailing: trailingTyped)
             playSwitchSound(); menuBar.updateStatusTitleAndColor()
             return true
         }
     }
 
+    /// The character the same key types in the other layout ("?" → ",").
+    private func convertedBoundary(_ boundary: UnicodeScalar, from source: KeyboardLayoutConverter.Script) -> UnicodeScalar {
+        let other: KeyboardLayoutConverter.Script = source == .latin ? .cyrillic : .latin
+        let mapped = KeyboardLayoutConverter.convert(String(Character(boundary)), from: source, to: other)
+        return mapped.unicodeScalars.count == 1 ? mapped.unicodeScalars.first! : boundary
+    }
+
     /// For a word whose start we didn't see: once the app has taken the
     /// boundary, read the field and decide only if the buffered text really is
     /// a whole word there. Without a readable field it stays untouched.
-    private func processIfWholeWordLater(_ token: String, typedIn source: KeyboardLayoutConverter.Script) {
+    private func processIfWholeWordLater(_ token: String, typedIn source: KeyboardLayoutConverter.Script,
+                                         boundary: UnicodeScalar?) {
         if isRunningUnitTests || testSimulationMode {
             dlog("[PROC] skip: word start unknown")
             return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Timing.commitDelay) {
-            guard let el = self.axFocusedElement() else { return self.dlog("[PROC] skip: word start unknown, no AX") }
-            let target = AXTextTarget(element: el)
-            guard let text = target.text, let sel = target.selection, sel.length == 0,
-                  WordReplacementPlanner.isWholeWord(token, beforeCaret: sel.location, in: text as NSString) else {
-                return self.dlog("[PROC] skip: \(token) is not a whole word in the field")
+        // Some apps (Word, Telegram) show the last keys in their field a
+        // little late: look once more before giving up on the word.
+        func check(after delay: Double, retry: Bool) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard let el = self.axFocusedElement() else { return self.dlog("[PROC] skip: word start unknown, no AX") }
+                let target = AXTextTarget(element: el)
+                guard let text = target.text, let sel = target.selection, sel.length == 0,
+                      WordReplacementPlanner.isWholeWord(token, beforeCaret: sel.location, in: text as NSString) else {
+                    if retry { return check(after: Timing.fieldCatchUp, retry: false) }
+                    return self.dlog("[PROC] skip: \(token) is not a whole word in the field")
+                }
+                let (core, trailing, decision) = self.decider.decide(token: token, typedIn: source)
+                // The boundary already went through to the app.
+                _ = self.act(on: decision, core: core, trailing: trailing, source: source,
+                             keepFollowingBoundary: true, boundary: boundary)
             }
-            let (core, trailing, decision) = self.decider.decide(token: token, typedIn: source)
-            // The boundary already went through to the app.
-            _ = self.act(on: decision, core: core, trailing: trailing, source: source,
-                         keepFollowingBoundary: true, boundary: nil)
         }
+        check(after: Timing.commitDelay, retry: true)
     }
 
     private func oppositeLanguagePrefix(_ prefix: String) -> String {
@@ -1092,10 +1141,13 @@ final class AppCoordinator: NSObject {
             // in; a special boundary (return/tab) was let through and is handled
             // by the app itself, so there is nothing to reinsert.
             let boundaryToInsert: UnicodeScalar? = keepFollowingBoundary ? nil : boundary
-            if self.axReplaceWordBeforeCaret(original: oldWord, with: newWord,
+            // Edit the word together with punctuation kept after it ("j[jxt,"),
+            // so a swallowed boundary is put back after that punctuation, not
+            // between it and the word ("охоче ,").
+            if self.axReplaceWordBeforeCaret(original: oldWord + trailing, with: newWord + trailing,
                                              restoreLangPrefix: restoreLangPrefix,
                                              boundaryToInsert: boundaryToInsert) {
-                self.dlog("[REPLACE] AX edit applied: \(oldWord) → \(newWord)")
+                self.dlog("[REPLACE] AX edit applied: \(oldWord + trailing) → \(newWord + trailing)")
                 // The text edit needed no layout switch; switch only so the user
                 // continues typing in the target layout (UX).
                 let switchTo = self.layoutID(forLanguagePrefix: targetLangPrefix) ?? self.otherLayoutID()
@@ -1107,7 +1159,7 @@ final class AppCoordinator: NSObject {
             // user's new keys, give it a moment, and try the precise edit again.
             self.isSynthesizing = true
             DispatchQueue.main.asyncAfter(deadline: .now() + Timing.commitDelay) {
-                if self.axReplaceWordBeforeCaret(original: oldWord, with: newWord,
+                if self.axReplaceWordBeforeCaret(original: oldWord + trailing, with: newWord + trailing,
                                                  restoreLangPrefix: restoreLangPrefix,
                                                  boundaryToInsert: boundaryToInsert) {
                     self.dlog("[REPLACE] AX edit applied on retry: \(oldWord) → \(newWord)")
