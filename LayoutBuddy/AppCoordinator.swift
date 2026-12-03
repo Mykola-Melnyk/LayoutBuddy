@@ -145,6 +145,17 @@ final class AppCoordinator: NSObject {
     }
     private var ambiguityStack: [AmbiguousCandidate] = []
     private let ambiguityMax = 5
+    /// How many words back a pending fix (ambiguous word, undo) may still be
+    /// applied. Accessibility edits find the word exactly, so a few words are
+    /// fine. Keystroke edits only reach the word just typed: stepping back by
+    /// words with ⌥← drifted (punctuation, line wraps) and sent the caret
+    /// across the text, and Word's word selection takes the space after it.
+    private let maxWordsBackAX = 5
+    private let maxWordsBackKeystrokes = 0
+
+    private func isReachable(wordsAhead: Int, keystrokeOnly: Bool) -> Bool {
+        wordsAhead <= (keystrokeOnly ? maxWordsBackKeystrokes : maxWordsBackAX)
+    }
     private let contextRadius = 8
 
     // Synthetic-keystroke choreography relies on giving the target app time to
@@ -633,10 +644,9 @@ final class AppCoordinator: NSObject {
             return Unmanaged.passUnretained(event)
         }
 
-        if scalar == UnicodeScalar(64) { // '@'
+        if scalar == UnicodeScalar(64) { // '@' — the address counts as one word, when it ends
             wordParser.clear()
             inEmail = true
-            bumpWordsAhead()
             return Unmanaged.passUnretained(event)
         }
 
@@ -670,11 +680,13 @@ final class AppCoordinator: NSObject {
             // previous letter instead ("привітnяк" in Chromium).
             let boundary: UnicodeScalar? = specialBoundary ? nil : scalar
             dlog("[KEY] boundary before process buffer=\(wordParser.buffer) scalar=\(scalar)")
+            let endsWord = !wordParser.buffer.isEmpty
             let replaced = processBufferedWordIfNeeded(keepFollowingBoundary: specialBoundary, boundary: boundary)
             dlog("[KEY] boundary after process buffer=\(wordParser.buffer)")
             // We watched this boundary land, so the next word's start is known.
             textBeforeWordUnknown = false
-            bumpWordsAhead()
+            // Count words, not boundary characters: "word, " is one word.
+            if endsWord { bumpWordsAhead() }
 
             if specialBoundary {
                 return Unmanaged.passUnretained(event)
@@ -686,9 +698,10 @@ final class AppCoordinator: NSObject {
             return nil
         }
 
+        let endsWord = !wordParser.buffer.isEmpty
         wordParser.clear()
         textBeforeWordUnknown = false
-        bumpWordsAhead()
+        if endsWord { bumpWordsAhead() }
         return Unmanaged.passUnretained(event)
     }
 
@@ -751,6 +764,12 @@ final class AppCoordinator: NSObject {
             if self.lastCorrectionUndo != nil {
                 self.lastCorrectionUndo?.wordsAhead += 1
             }
+            // Forget fixes that are now too far back to reach safely.
+            self.ambiguityStack.removeAll { !self.isReachable(wordsAhead: $0.wordsAhead, keystrokeOnly: $0.keystrokeOnly) }
+            if let undo = self.lastCorrectionUndo,
+               !self.isReachable(wordsAhead: undo.wordsAhead, keystrokeOnly: undo.keystrokeOnly) {
+                self.lastCorrectionUndo = nil
+            }
         }
         if Thread.isMainThread { bump() } else { DispatchQueue.main.async(execute: bump) }
     }
@@ -804,7 +823,9 @@ final class AppCoordinator: NSObject {
         case .keep:
             return false
         case .ambiguous(let converted):
-            captureAmbiguityLater(original: core, converted: converted, targetLangPrefix: otherLangPrefix)
+            // The boundary (and any trailing punctuation) follows the word.
+            captureAmbiguityLater(original: core, converted: converted, targetLangPrefix: otherLangPrefix,
+                                  charsAfter: trailing.count + 1)
             return false
         case .convert(let converted):
             replaceLastWord(original: core, with: converted, restoreLangPrefix: curLangPrefix, targetLangPrefix: otherLangPrefix,
@@ -888,10 +909,14 @@ final class AppCoordinator: NSObject {
 
     private func correctLastAmbiguousWord() {
         if ambiguityStack.isEmpty {
-            if lastCorrectionUndo != nil {
+            // Nothing ambiguous: flip back an automatic correction only if it
+            // just happened. Reaching for an older one surprised people and,
+            // done with keystrokes, sent the caret across the text.
+            if let undo = lastCorrectionUndo, undo.wordsAhead <= 0 {
                 undoLastCorrection()
                 return
             }
+            dlog("[HOTKEY] nothing to convert")
             NSSound.beep()
             return
         }
@@ -920,8 +945,14 @@ final class AppCoordinator: NSObject {
 
         // Prefer an exact-string AX replacement in the focused field (robust for
         // punctuation and blind undos); then the stored-range AX path; then keys.
-        if axUndoByText(undo) { return dlog("[UNDO] AX by text: \(undo.corrected) → \(undo.original)") }
+        // Matching by text only identifies the word right before the caret.
+        if undo.wordsAhead <= 0, axUndoByText(undo) { return dlog("[UNDO] AX by text: \(undo.corrected) → \(undo.original)") }
         if !undo.keystrokeOnly, applyAXUndo(undo) { return dlog("[UNDO] AX by range: \(undo.corrected) → \(undo.original)") }
+        guard isReachable(wordsAhead: undo.wordsAhead, keystrokeOnly: true) else {
+            dlog("[UNDO] \(undo.corrected) is \(undo.wordsAhead) words back; too far to reach with keystrokes")
+            NSSound.beep()
+            return
+        }
         dlog("[UNDO] keystrokes: \(undo.corrected) → \(undo.original) wordsAhead=\(undo.wordsAhead) charsAfter=\(undo.charsAfter)")
         fallbackNavigateAndUndo(undo)
     }
@@ -1521,7 +1552,7 @@ final class AppCoordinator: NSObject {
     }
 
     // If AX fails at capture time, push a "blind" candidate so hotkey can still fix it.
-    private func pushBlindAmbiguity(original: String, converted: String, targetLangPrefix: String) {
+    private func pushBlindAmbiguity(original: String, converted: String, targetLangPrefix: String, charsAfter: Int) {
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let cand = AmbiguousCandidate(
             element: nil, pid: pid, range: nil,
@@ -1529,7 +1560,7 @@ final class AppCoordinator: NSObject {
             before: "", after: "",
             when: CFAbsoluteTimeGetCurrent(),
             targetLangPrefix: targetLangPrefix,
-            keystrokeOnly: true, wordsAhead: 0
+            keystrokeOnly: true, wordsAhead: 0, charsAfter: charsAfter
         )
         ambiguityStack.append(cand)
         if ambiguityStack.count > ambiguityMax { _ = ambiguityStack.removeFirst() }
@@ -1540,22 +1571,25 @@ final class AppCoordinator: NSObject {
     private func captureAmbiguityLater(original: String,
                                        converted: String,
                                        targetLangPrefix: String,
+                                       charsAfter: Int,
                                        delay: Double = Timing.captureTie) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             if self.isSynthesizing {
                 self.captureAmbiguityLater(original: original,
                                            converted: converted,
                                            targetLangPrefix: targetLangPrefix,
+                                           charsAfter: charsAfter,
                                            delay: delay)
             } else {
                 self.captureAmbiguity(original: original,
                                       converted: converted,
-                                      targetLangPrefix: targetLangPrefix)
+                                      targetLangPrefix: targetLangPrefix,
+                                      charsAfter: charsAfter)
             }
         }
     }
 
-    private func captureAmbiguity(original: String, converted: String, targetLangPrefix: String) {
+    private func captureAmbiguity(original: String, converted: String, targetLangPrefix: String, charsAfter: Int) {
         if let el = axFocusedElement(), let caret = axSelectedRange(el) {
             let coreLen = (original as NSString).length
             if caret.location >= coreLen {
@@ -1622,7 +1656,7 @@ final class AppCoordinator: NSObject {
             }
         }
 
-        pushBlindAmbiguity(original: original, converted: converted, targetLangPrefix: targetLangPrefix)
+        pushBlindAmbiguity(original: original, converted: converted, targetLangPrefix: targetLangPrefix, charsAfter: charsAfter)
     }
 
     // Apply most recent candidate; try AX (precise), else keystroke fallback
@@ -1830,32 +1864,24 @@ final class AppCoordinator: NSObject {
             return
         }
         #endif
+        guard isReachable(wordsAhead: cand.wordsAhead, keystrokeOnly: true) else {
+            dlog("[NAVREP] \(cand.original) is \(cand.wordsAhead) words back; too far to reach with keystrokes")
+            NSSound.beep()
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + Timing.navReplace) { self.afterModifiersReleased {
             let curID = self.layoutManager.currentInputSourceID()
             let targetID = self.layoutID(forLanguagePrefix: cand.targetLangPrefix) ?? self.otherLayoutID()
             self.dlog("[NAVREP] start synth=\(self.isSynthesizing) curID=\(curID) targetID=\(targetID) buffer=\(self.wordParser.buffer)")
             self.isSynthesizing = true
 
-            // Undo of the most recent correction: the caret is right after the
-            // corrected text, so select it by exact length. Word navigation
-            // would split a leading-punctuation correction (",fu") and leave
-            // the comma behind (",fuбаг"). Other cases still navigate by word.
-            let exactSelect = !recordUndo && cand.wordsAhead == 0
-            let stepsLeft = max(1, cand.wordsAhead + 1)
-
-            if exactSelect {
-                // Step back over the boundary typed after the word, then erase
-                // it a character at a time. Deleting a *selection* instead lets
-                // Word's smart cut take the neighbouring space too, and Pages
-                // mangled text typed over a selection ("ok hbdsn").
-                for _ in 0..<cand.charsAfter { self.tapKey(.leftArrow) }
-                self.sendBackspace(times: cand.original.count)
-            } else {
-                // Type straight over the selected word (see above for why it
-                // isn't deleted first).
-                for _ in 0..<stepsLeft { self.optLeft() }
-                self.shiftOptRight()
-            }
+            // Only the word just typed is reachable here (see
+            // maxWordsBackKeystrokes): step back over the boundary typed after
+            // it, then erase it a character at a time. Selecting it instead
+            // lets Word's smart cut / word selection take the neighbouring
+            // space, and Pages mangled text typed over a selection.
+            for _ in 0..<cand.charsAfter { self.tapKey(.leftArrow) }
+            self.sendBackspace(times: cand.original.count)
 
             // Switch to target layout and type converted word
             self.ensureSwitch(to: targetID) {
@@ -1866,15 +1892,12 @@ final class AppCoordinator: NSObject {
                         original: cand.original,
                         corrected: cand.converted,
                         restoreLangPrefix: self.oppositeLanguagePrefix(cand.targetLangPrefix),
-                        wordsAhead: cand.wordsAhead
+                        wordsAhead: cand.wordsAhead,
+                        charsAfter: cand.charsAfter
                     )
                 }
                 // Return caret to where it was
-                if exactSelect {
-                    for _ in 0..<cand.charsAfter { self.tapKey(.rightArrow) }
-                } else {
-                    for _ in 0..<stepsLeft { self.optRight() }
-                }
+                for _ in 0..<cand.charsAfter { self.tapKey(.rightArrow) }
                 self.menuBar.updateStatusTitleAndColor()
                 self.playSwitchSound()
                 self.isSynthesizing = false

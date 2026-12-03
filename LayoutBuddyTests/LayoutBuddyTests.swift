@@ -519,6 +519,68 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.testCapturedText(), "цщклі!")
     }
 
+    // Bug: with no ambiguous word, the hotkey reverted an older correction,
+    // stepping back word by word — the caret ran across the text and changed
+    // an unrelated word. Once another word is typed it must leave text alone.
+    func testConvertAmbiguousHotkeyLeavesOlderCorrectionAlone() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = LayoutPreferences(defaults: defaults)
+        let app = makeApp(preferences: prefs)
+
+        try type("цщклі", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: "!"))
+        XCTAssertEqual(app.testCapturedText(), "works!")
+        try type("hello ", into: app)
+        app.testDocumentText = "works! hello "
+
+        let event = try keyEvent(keyCode: prefs.convertHotkey.keyCode,
+                                 flags: CGEventFlags(rawValue: UInt64(prefs.convertHotkey.modifiers.rawValue)))
+        _ = app.testHandleKeyEvent(type: .keyDown, event: event)
+        XCTAssertEqual(app.testCapturedText(), "works! hello ")
+    }
+
+    // Punctuation after a correction isn't another word: the correction is
+    // still the last word, so the hotkey can still flip it back.
+    func testPunctuationDoesNotCountAsAWord() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = LayoutPreferences(defaults: defaults)
+        let app = makeApp(preferences: prefs)
+
+        try type("csv", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "сім ")
+        try type("- ", into: app)
+
+        let event = try keyEvent(keyCode: prefs.convertHotkey.keyCode,
+                                 flags: CGEventFlags(rawValue: UInt64(prefs.convertHotkey.modifiers.rawValue)))
+        _ = app.testHandleKeyEvent(type: .keyDown, event: event)
+        XCTAssertEqual(app.testCapturedText(), "csv ")
+    }
+
+    // An ambiguous word only reachable by keystrokes is dropped once more
+    // than one word follows it, instead of being "fixed" blind.
+    func testDistantKeystrokeOnlyAmbiguityIsDropped() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = LayoutPreferences(defaults: defaults)
+        let app = makeApp(preferences: prefs)
+        app.testDocumentText = "the "
+        app.testPushAmbiguity(original: "the", converted: "еру", targetLangPrefix: "uk", wordsAhead: 0)
+
+        try type("one two ", into: app)
+        app.testDocumentText = "the one two "
+
+        let event = try keyEvent(keyCode: prefs.convertHotkey.keyCode,
+                                 flags: CGEventFlags(rawValue: UInt64(prefs.convertHotkey.modifiers.rawValue)))
+        _ = app.testHandleKeyEvent(type: .keyDown, event: event)
+        XCTAssertEqual(app.testCapturedText(), "the one two ")
+    }
+
     func testCursorNavigationClearsCurrentWordBuffer() throws {
         let app = makeApp()
 
