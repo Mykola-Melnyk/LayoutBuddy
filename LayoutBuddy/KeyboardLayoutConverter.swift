@@ -94,6 +94,22 @@ enum KeyboardLayoutConverter {
         return convert(word, from: from, to: to)
     }
 
+    /// Flips a whole selection typed in the wrong layout. The script with more
+    /// letters is taken as the one it was typed in, and every character —
+    /// punctuation too — becomes what its key types in the other layout, so
+    /// flipping twice gives the original back. Nil when there are no letters.
+    static func flipLayout(of text: String) -> (text: String, from: Script, to: Script)? {
+        var latin = 0, cyrillic = 0
+        for s in text.unicodeScalars {
+            if (0x41...0x5A).contains(s.value) || (0x61...0x7A).contains(s.value) { latin += 1 }
+            else if (0x0400...0x04FF).contains(s.value) { cyrillic += 1 }
+        }
+        guard latin + cyrillic > 0 else { return nil }
+        let from: Script = cyrillic > latin ? .cyrillic : .latin
+        let to: Script = from == .latin ? .cyrillic : .latin
+        return (convert(text, from: from, to: to), from, to)
+    }
+
     /// Whether a Latin punctuation key types a Ukrainian letter (see `KeyMap`).
     static func isLatinLetterKey(_ character: Character) -> Bool {
         current.latinLetterKeys.contains(character)

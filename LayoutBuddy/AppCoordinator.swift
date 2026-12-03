@@ -117,6 +117,8 @@ final class AppCoordinator: NSObject {
 
     // Captured document text during tests
     var testDocumentText: String = ""
+    /// Tests: the selection "Convert selected text" works on.
+    var testSelectedText: String = ""
     /// Tests: pretend the live layout is (or isn't) Latin, instead of
     /// depending on whichever layout the Mac happens to have selected.
     var testLatinLayoutOverride: Bool?
@@ -288,6 +290,10 @@ final class AppCoordinator: NSObject {
             self?.undoLastCorrection()
         }
 
+        menuBar.onConvertSelection = { [weak self] in
+            self?.convertSelection()
+        }
+
         menuBar.setConversion(on: conversionOn)
     }
 
@@ -337,6 +343,17 @@ final class AppCoordinator: NSObject {
 
     @objc func addWordToBoth(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>?) {
         addSelectedWord(from: pboard, to: [.english, .ukrainian])
+    }
+
+    /// Right-click → Services → "LayoutBuddy: Convert Layout": the app hands us
+    /// the selection and puts back what we return — no keystrokes involved.
+    @objc func convertLayoutService(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>?) {
+        guard let text = pboard.string(forType: .string),
+              let flip = KeyboardLayoutConverter.flipLayout(of: text) else { return }
+        pboard.clearContents()
+        pboard.setString(flip.text, forType: .string)
+        dlog("[SELECTION] service: \(text) → \(flip.text)")
+        switchLayoutAfterSelection(to: flip.to)
     }
 
     private func addSelectedWord(from pboard: NSPasteboard, to languages: Set<UserDictionary.Language>) {
@@ -615,6 +632,15 @@ final class AppCoordinator: NSObject {
         if keyCode == forceHK.keyCode && filtered == forceHK.modifiers {
             dlog("[HOTKEY] force-correct pressed")
             let work = { [self] in self.forceCorrectLastWord() }
+            if isRunningUnitTests || testSimulationMode { work() }
+            else { DispatchQueue.main.async(execute: work) }
+            return nil
+        }
+
+        let selectionHK = preferences.convertSelectionHotkey
+        if keyCode == selectionHK.keyCode && filtered == selectionHK.modifiers {
+            dlog("[HOTKEY] convert selection pressed")
+            let work = { [self] in self.convertSelection() }
             if isRunningUnitTests || testSimulationMode { work() }
             else { DispatchQueue.main.async(execute: work) }
             return nil
@@ -979,6 +1005,82 @@ final class AppCoordinator: NSObject {
             keystrokeOnly: false,
             wordsAhead: 0
         )
+    }
+
+    // MARK: - Convert selection
+
+    /// Converts the selected text to the other layout ("Ghbdsn/" ⇄ "Привіт.")
+    /// and leaves the result selected, so doing it again flips it back.
+    private func convertSelection() {
+        loseTrackOfText("convert selection")
+        #if DEBUG
+        if isRunningUnitTests || testSimulationMode {
+            if let flip = KeyboardLayoutConverter.flipLayout(of: testSelectedText) { testSelectedText = flip.text }
+            return
+        }
+        #endif
+        afterModifiersReleased {
+            if self.axConvertSelection() { return }
+            self.convertSelectionByCopying()
+        }
+    }
+
+    /// The precise path: read the selection, replace it, reselect the result.
+    private func axConvertSelection() -> Bool {
+        guard let el = axFocusedElement(), axWritable(el),
+              let sel = axSelectedRange(el), sel.length > 0,
+              let selected = axStringForRange(el, CFRange(location: sel.location, length: sel.length)),
+              let flip = KeyboardLayoutConverter.flipLayout(of: selected) else { return false }
+        let newRange = NSRange(location: sel.location, length: (flip.text as NSString).length)
+        isSynthesizing = true
+        _ = AXTextTarget(element: el).replace(sel, with: flip.text)
+        let took = axEditTook {
+            self.axStringForRange(el, CFRange(location: newRange.location, length: newRange.length)) == flip.text
+        }
+        if took { _ = axSetSelectedRange(el, newRange) }
+        isSynthesizing = false
+        guard took else { return false }
+        dlog("[SELECTION] AX: \(selected) → \(flip.text)")
+        if let full = axStringValue(el) {
+            let (before, after) = axContext(around: newRange, in: full as NSString)
+            rememberAXUndo(element: el, range: newRange, original: selected, corrected: flip.text,
+                           before: before, after: after, restoreLangPrefix: flip.from.languagePrefix)
+        }
+        switchLayoutAfterSelection(to: flip.to)
+        return true
+    }
+
+    /// Without Accessibility: copy the selection, then type the result over it.
+    private func convertSelectionByCopying() {
+        isSynthesizing = true
+        let pb = NSPasteboard.general
+        let snapshot = PasteboardSnapshot(from: pb)
+        pb.clearContents()
+        tapKeyWithFlags(CGKeyCode(kVK_ANSI_C), flags: .maskCommand)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Timing.clipboardCopy) {
+            let selected = pb.string(forType: .string) ?? ""
+            snapshot.restore(to: pb)
+            guard let flip = KeyboardLayoutConverter.flipLayout(of: selected) else {
+                self.isSynthesizing = false
+                self.dlog("[SELECTION] nothing selected")
+                return NSSound.beep()
+            }
+            self.dlog("[SELECTION] keystrokes: \(selected) → \(flip.text)")
+            let targetID = self.layoutID(forLanguagePrefix: flip.to.languagePrefix) ?? self.otherLayoutID()
+            self.ensureSwitch(to: targetID) {
+                self.typeUnicode(flip.text)
+                self.menuBar.updateStatusTitleAndColor()
+                self.playSwitchSound()
+                self.isSynthesizing = false
+            }
+        }
+    }
+
+    /// Carry on typing in the language the selection was converted to.
+    private func switchLayoutAfterSelection(to script: KeyboardLayoutConverter.Script) {
+        let targetID = layoutID(forLanguagePrefix: script.languagePrefix) ?? otherLayoutID()
+        ensureSwitch(to: targetID) { self.menuBar.updateStatusTitleAndColor() }
+        playSwitchSound()
     }
 
     // MARK: - Ambiguity actions

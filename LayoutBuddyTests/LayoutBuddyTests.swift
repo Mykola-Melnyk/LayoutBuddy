@@ -55,6 +55,16 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.convert("п’ять", from: "uk", to: "en"), "g\\znm")   // typographic apostrophe too
     }
 
+    func testFlipLayoutOfASelection() throws {
+        let typed = try XCTUnwrap(KeyboardLayoutConverter.flipLayout(of: "Ghbdsn/ Zr cghfdb&"))
+        XCTAssertEqual(typed.text, "Привіт. Як справи?")
+        XCTAssertEqual(typed.to, .cyrillic)
+        // Flipping twice gives the original back.
+        XCTAssertEqual(KeyboardLayoutConverter.flipLayout(of: typed.text)?.text, "Ghbdsn/ Zr cghfdb&")
+        XCTAssertEqual(KeyboardLayoutConverter.flipLayout(of: "руддщ цщкдв")?.text, "hello world")
+        XCTAssertNil(KeyboardLayoutConverter.flipLayout(of: "123 - 456"))
+    }
+
     func testShiftedPunctuationMapsToTheSameKey() {
         let app = makeApp()
 
@@ -587,6 +597,34 @@ final class LayoutBuddyTests: XCTestCase {
         try type("gmail.com", into: app)
         _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
         XCTAssertEqual(app.testCapturedText(), "mykola@")
+    }
+
+    func testConvertSelectionHotkeyFlipsTheSelection() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = LayoutPreferences(defaults: defaults)
+        let app = makeApp(preferences: prefs)
+        app.testSelectedText = "Ghbdsn? zr"
+
+        let hotkey = try keyEvent(keyCode: prefs.convertSelectionHotkey.keyCode,
+                                  flags: CGEventFlags(rawValue: UInt64(prefs.convertSelectionHotkey.modifiers.rawValue)))
+        XCTAssertNil(app.testHandleKeyEvent(type: .keyDown, event: hotkey))
+        XCTAssertEqual(app.testSelectedText, "Привіт, як")
+        _ = app.testHandleKeyEvent(type: .keyDown, event: hotkey)
+        XCTAssertEqual(app.testSelectedText, "Ghbdsn? zr")
+    }
+
+    // Right-click → Services → "LayoutBuddy: Convert Layout" returns the
+    // converted selection on the same pasteboard.
+    func testConvertLayoutServiceReturnsTheConvertedText() {
+        let app = makeApp()
+        let pb = NSPasteboard(name: NSPasteboard.Name("LayoutBuddyTests-\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+        pb.clearContents()
+        pb.setString("Ghbdsn/ Zr cghfdb&", forType: .string)
+        app.convertLayoutService(pb, userData: nil, error: nil)
+        XCTAssertEqual(pb.string(forType: .string), "Привіт. Як справи?")
     }
 
     func testPunctuationAfterAKeptWordStaysAsTyped() throws {
@@ -1210,6 +1248,11 @@ final class LayoutPreferencesTests: XCTestCase {
                        Hotkey(keyCode: CGKeyCode(kVK_ANSI_F), modifiers: [.control, .option, .command], display: "⌃⌥⌘F"))
         XCTAssertEqual(prefs.undoCorrectionHotkey,
                        Hotkey(keyCode: CGKeyCode(kVK_ANSI_Z), modifiers: [.control, .option, .command], display: "⌃⌥⌘Z"))
+        XCTAssertEqual(prefs.convertSelectionHotkey,
+                       Hotkey(keyCode: CGKeyCode(kVK_ANSI_S), modifiers: [.control, .option, .command], display: "⌃⌥⌘S"))
+        let all = [prefs.toggleHotkey, prefs.convertHotkey, prefs.forceCorrectHotkey,
+                   prefs.undoCorrectionHotkey, prefs.convertSelectionHotkey]
+        XCTAssertEqual(Set(all.map { "\($0.keyCode)-\($0.modifiers.rawValue)" }).count, all.count, "default hotkeys collide")
     }
 
     func testHotkeyPersistsAndRoundTrips() throws {

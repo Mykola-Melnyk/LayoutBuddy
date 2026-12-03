@@ -48,6 +48,26 @@ final class LayoutPreferences {
     private let kConvertHotkeyKey = "ConvertLastHotkey"
     private let kForceCorrectHotkeyKey = "ForceCorrectLastWordHotkey"
     private let kUndoCorrectionHotkeyKey = "UndoLastCorrectionHotkey"
+    private let kConvertSelectionHotkeyKey = "ConvertSelectionHotkey"
+
+    var convertSelectionHotkey: Hotkey {
+        get {
+            if let data = defaults.data(forKey: kConvertSelectionHotkeyKey),
+               let hk = try? JSONDecoder().decode(Hotkey.self, from: data) {
+                return hk
+            }
+            return Hotkey(
+                keyCode: CGKeyCode(kVK_ANSI_S),
+                modifiers: [.control, .option, .command],
+                display: "⌃⌥⌘S"
+            )
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: kConvertSelectionHotkeyKey)
+            }
+        }
+    }
 
     var toggleHotkey: Hotkey {
         get {
