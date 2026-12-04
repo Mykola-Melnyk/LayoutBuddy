@@ -135,6 +135,12 @@ final class AppCoordinator: NSObject {
     // Word tracking
     private var wordParser = WordParser()
     private var inEmail = false
+    /// What was typed since the last whitespace (or since we lost track), as
+    /// it went into the text: an address typed on the Ukrainian layout is
+    /// several "words" to the buffer, so it is checked as a whole when it ends.
+    private var run = ""
+    /// Something in `run` was edited, so it no longer matches the text.
+    private var runEdited = false
     /// True when we didn't see where the current word started (see
     /// `loseTrackOfText`); cleared once we watch a boundary being typed.
     private var textBeforeWordUnknown = false
@@ -678,6 +684,9 @@ final class AppCoordinator: NSObject {
         let hasCtrl = filtered.contains(.control)
         let hasAlt  = filtered.contains(.option)
 
+        // Our hotkeys edit the text too; other shortcuts lose track below.
+        if hasCmd || hasCtrl || hasAlt { runEdited = true }
+
         let toggleHK = preferences.toggleHotkey
         if keyCode == toggleHK.keyCode && filtered == toggleHK.modifiers {
             if isRunningUnitTests || testSimulationMode {
@@ -756,6 +765,7 @@ final class AppCoordinator: NSObject {
             } else {
                 wordParser.removeLast()
                 noteTypedCharacters(-1)
+                if !run.isEmpty { run.removeLast() }
             }
             return Unmanaged.passUnretained(event)
         }
@@ -772,11 +782,15 @@ final class AppCoordinator: NSObject {
         // may end (script change) has been dealt with, as it comes after it.
         if !isWordLetter, Self.insertsText(scalar) { noteTypedCharacters(1) }
 
+        let isWhitespace = CharacterSet.whitespacesAndNewlines.contains(scalar)
         if inEmail {
-            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+            if isWhitespace {
                 inEmail = false
                 textBeforeWordUnknown = false
                 bumpWordsAhead()
+                startRun()
+            } else if Self.insertsText(scalar) {
+                run.unicodeScalars.append(scalar)
             }
             return Unmanaged.passUnretained(event)
         }
@@ -784,6 +798,7 @@ final class AppCoordinator: NSObject {
         if scalar == UnicodeScalar(64) { // '@' — the address counts as one word, when it ends
             wordParser.clear()
             inEmail = true
+            run.unicodeScalars.append(scalar)
             return Unmanaged.passUnretained(event)
         }
 
@@ -803,6 +818,7 @@ final class AppCoordinator: NSObject {
             dlog("[KEY] after script block buffer=\(wordParser.buffer)")
             noteTypedCharacters(1)
             wordParser.append(character: scalar)
+            run.unicodeScalars.append(scalar)
             return Unmanaged.passUnretained(event)
         }
 
@@ -818,8 +834,21 @@ final class AppCoordinator: NSObject {
             let boundary: UnicodeScalar? = specialBoundary ? nil : scalar
             dlog("[KEY] boundary before process buffer=\(wordParser.buffer) scalar=\(scalar)")
             let endsWord = !wordParser.buffer.isEmpty
-            let replaced = processBufferedWordIfNeeded(keepFollowingBoundary: specialBoundary, boundary: boundary,
+            let replaced: Bool
+            if isWhitespace, !runEdited, let email = Self.emailTypedOnUkrainianLayout(run) {
+                replaced = convertTypedEmail(run, to: email, keepFollowingBoundary: specialBoundary,
+                                             boundary: boundary, holding: isReturn ? event : nil)
+            } else if !isWhitespace, !runEdited, Self.emailTypedOnUkrainianLayout(run) != nil {
+                // Punctuation right after such an address ("…пьфшдюсщь."): the
+                // domain is no word of its own; the address goes as a whole.
+                wordParser.clear()
+                replaced = false
+            } else {
+                replaced = processBufferedWordIfNeeded(keepFollowingBoundary: specialBoundary, boundary: boundary,
                                                        holding: isReturn ? event : nil)
+            }
+            if isWhitespace { startRun() }
+            else if Self.insertsText(scalar) { run.unicodeScalars.append(scalar) }
             dlog("[KEY] boundary after process buffer=\(wordParser.buffer)")
             // We watched this boundary land, so the next word's start is known.
             textBeforeWordUnknown = false
@@ -890,6 +919,7 @@ final class AppCoordinator: NSObject {
         dlog("[TRACK] lost (\(reason)); dropped buffer=\(wordParser.buffer)")
         wordParser.clear()
         inEmail = false
+        startRun()
         textBeforeWordUnknown = true
         ambiguityStack.removeAll { $0.keystrokeOnly }
         if lastCorrectionUndo?.keystrokeOnly == true {
@@ -921,6 +951,75 @@ final class AppCoordinator: NSObject {
     }
 
     // MARK: - Process a completed word
+
+    // MARK: - E-mail addresses typed on the Ukrainian layout
+
+    private func startRun() {
+        run = ""
+        runEdited = false
+    }
+
+    /// Top-level domains an address typed on the wrong layout may end with:
+    /// a Ukrainian word glued to a quote must not pass for an address.
+    private static let emailTopLevelDomains: Set<String> = [
+        "com", "net", "org", "edu", "gov", "mil", "int", "info", "biz", "name", "pro",
+        "io", "co", "me", "ai", "app", "dev", "tech", "online", "site", "xyz", "email", "cloud",
+        "ua", "uk", "us", "ca", "au", "nz", "eu", "de", "fr", "it", "es", "pt", "nl", "be",
+        "ch", "at", "pl", "cz", "sk", "hu", "ro", "bg", "md", "lt", "lv", "ee", "fi", "se",
+        "no", "dk", "ie", "gr", "tr", "il", "ge", "am", "az", "kz", "jp", "cn", "kr", "in",
+        "br", "mx", "ar", "tv", "cc", "ly", "gg", "to", "fm",
+    ]
+
+    /// The address in `typed` when it was typed on the Ukrainian layout —
+    /// "ькютшсрщдфіюч\"пьфшдюсщь", the quote being the key that types "@" —
+    /// read on the Latin one: "mr.nicholas.x@gmail.com". After it, the
+    /// Latin "." key ("ю") is converted, punctuation typed as such (the
+    /// Ukrainian "." or ",") is kept. Nil when that reading isn't an address.
+    static func emailTypedOnUkrainianLayout(_ typed: String) -> String? {
+        var body = Substring(typed), tail = ""
+        while let last = body.last, !(last.isLetter || last.isNumber) {
+            tail.insert(last, at: tail.startIndex)
+            body = body.dropLast()
+        }
+        guard body.filter({ $0 == "\"" }).count == 1,
+              body.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) else { return nil }
+        let latin = KeyboardLayoutConverter.convert(String(body), from: .cyrillic, to: .latin) + tail
+        var address = Substring(latin)
+        while let last = address.last, !(last.isASCII && (last.isLetter || last.isNumber)) { address = address.dropLast() }
+        let parts = address.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let local = parts[0], labels = parts[1].split(separator: ".", omittingEmptySubsequences: false)
+        let localChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-")
+        let labelChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+        guard let first = local.first, first.isASCII, first.isLetter || first.isNumber,
+              local.unicodeScalars.allSatisfy(localChars.contains),
+              labels.count >= 2,
+              labels.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("-") && !$0.hasSuffix("-")
+                                  && $0.unicodeScalars.allSatisfy(labelChars.contains) }),
+              let tld = labels.last, emailTopLevelDomains.contains(tld.lowercased()) else { return nil }
+        return latin
+    }
+
+    /// Replaces an address typed on the Ukrainian layout (`run`) with its
+    /// Latin reading, as one edit, and switches to the Latin layout.
+    private func convertTypedEmail(_ typed: String, to email: String, keepFollowingBoundary: Bool,
+                                   boundary: UnicodeScalar?, holding key: CGEvent?) -> Bool {
+        dlog("[EMAIL] typed on the Ukrainian layout: \(typed) → \(email)")
+        wordParser.clear()
+        // Its pieces were judged as words on the way: forget them.
+        ambiguityStack.removeAll { typed.contains($0.original) }
+        var keepFollowing = keepFollowingBoundary, newBoundary = boundary
+        if let key {
+            holdKeyForEdit(key)
+            keepFollowing = false
+            newBoundary = nil
+        }
+        replaceLastWord(original: typed, with: email, restoreLangPrefix: "uk", targetLangPrefix: "en",
+                        keepFollowingBoundary: keepFollowing, boundary: newBoundary,
+                        deleteCountOverride: typed.count, typedMark: typedChars)
+        playSwitchSound(); menuBar.updateStatusTitleAndColor()
+        return true
+    }
 
     /// - Parameter key: Return, to hold back while the word is corrected
     ///   (`holdKeyForEdit`). The result is then true when it was held.
@@ -1457,6 +1556,7 @@ final class AppCoordinator: NSObject {
                                  undoText: (original: String, corrected: String)? = nil,
                                  learnOnUndo: LearnedWord? = nil) {
         let deleteCount = deleteCountOverride ?? wordParser.buffer.count
+        runEdited = true   // what was typed since the last space is no longer all as typed
         let initialUndoWordsAhead = (keepFollowingBoundary || boundary != nil) ? -1 : 0
         let typedBoundary = boundary != nil || keepFollowingBoundary
         /// Completes the undo record the edit just saved.

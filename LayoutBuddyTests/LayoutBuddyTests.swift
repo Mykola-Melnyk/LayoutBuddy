@@ -706,6 +706,70 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.testCapturedText(), "mykola@")
     }
 
+    // The whole address typed on the Ukrainian layout — local part, the quote
+    // on the "@" key and the domain — becomes the address, not "ькютшсрщдфіюч\"gmail.com".
+    func testWholeEmailTypedOnTheUkrainianLayoutIsConverted() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = false
+        try type("ькютшсрщдфіюч\"пьфшдюсщь", into: app)
+        let space = try keyEvent(character: " ")
+        XCTAssertNil(app.testHandleKeyEvent(type: .keyDown, event: space))
+        XCTAssertEqual(app.testCapturedText(), "mr.nicholas.x@gmail.com ")
+    }
+
+    func testEmailTypedOnTheUkrainianLayoutBeforeReturn() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = false
+        try type("мфінф\"глкютуе", into: app)
+        let enter = try keyEvent(character: "\r", keyCode: CGKeyCode(kVK_Return))
+        XCTAssertNil(app.testHandleKeyEvent(type: .keyDown, event: enter), "held until the address is converted")
+        XCTAssertEqual(app.testCapturedText(), "vasya@ukr.net")
+        XCTAssertEqual(app.testQueuedEventsCount(), 0)
+    }
+
+    func testEmailReadingOfTextTypedOnTheUkrainianLayout() {
+        let cases: [(String, String?)] = [
+            ("ькютшсрщдфіюч\"пьфшдюсщь", "mr.nicholas.x@gmail.com"),
+            ("ькютшсрщдфіюч\"пьфшдюсщью", "mr.nicholas.x@gmail.com."),   // the Latin "." key after it
+            ("ькютшсрщдфіюч\"пьфшдюсщь.", "mr.nicholas.x@gmail.com."),   // the Ukrainian "." after it
+            ("ькютшсрщдфіюч\"пьфшдюсщь,", "mr.nicholas.x@gmail.com,"),
+            ("ш2024\"нфрщщюсщьюгф", "i2024@yahoo.com.ua"),
+            // Ukrainian text with quotes is not an address.
+            ("слово\"", nil),
+            ("\"слово\"знаю", nil),
+            ("слово\"знаючи", nil),                     // "pyf.xb" has no known domain
+            ("привіт\"світ", nil),                      // no dot in the domain
+            ("\"ькют\"пьфшдюсщь", nil),                // two quotes
+            ("ькют\"пьфшдюсщь\"", "mr.n@gmail.com\""),  // a closing quote after it stays
+            ("mr.nicholas@gmail.com", nil),             // typed on the Latin layout
+        ]
+        for (typed, expected) in cases {
+            XCTAssertEqual(AppCoordinator.emailTypedOnUkrainianLayout(typed), expected, typed)
+        }
+    }
+
+    // In a Ukrainian sentence the full stop after the address is typed as
+    // such; the domain must not be converted on its own at it.
+    func testEmailFollowedByUkrainianPunctuationIsConvertedWhole() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = false
+        try type("ькютшсрщдфіюч\"пьфшдюсщь.", into: app)
+        XCTAssertEqual(app.testCapturedText(), "", "nothing converted at the full stop")
+        let space = try keyEvent(character: " ")
+        XCTAssertNil(app.testHandleKeyEvent(type: .keyDown, event: space))
+        XCTAssertEqual(app.testCapturedText(), "mr.nicholas.x@gmail.com. ")
+    }
+
+    // A closing quote right after a Ukrainian word stays as typed.
+    func testUkrainianQuoteAfterAWordIsNotAnAddress() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = false
+        try type("\"привіт\"", into: app)
+        let space = try keyEvent(character: " ")
+        XCTAssertTrue(app.testHandleKeyEvent(type: .keyDown, event: space)?.takeUnretainedValue() === space)
+        XCTAssertEqual(app.testCapturedText(), "")
+    }
+
     func testConvertSelectionHotkeyFlipsTheSelection() throws {
         let suiteName = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
