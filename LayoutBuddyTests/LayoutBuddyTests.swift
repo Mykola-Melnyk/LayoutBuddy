@@ -538,6 +538,41 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.testCapturedText(), "привіт,")
     }
 
+    // Chat apps send on Return: it must wait until the word before it is fixed.
+    func testReturnWaitsForTheWordBeforeIt() throws {
+        let app = makeApp()
+        try type("ghbdsn", into: app)
+        let enter = try keyEvent(character: "\r", keyCode: CGKeyCode(kVK_Return))
+        let returned = app.testHandleKeyEvent(type: .keyDown, event: enter)
+        XCTAssertNil(returned, "Return is held, then replayed after the edit")
+        XCTAssertEqual(app.testCapturedText(), "привіт")
+        // The hold is over: the next key isn't queued behind it.
+        let next = try keyEvent(character: "f")
+        XCTAssertTrue(app.testHandleKeyEvent(type: .keyDown, event: next)?.takeUnretainedValue() === next)
+        XCTAssertEqual(app.testQueuedEventsCount(), 0)
+    }
+
+    func testReturnAfterAWordThatStaysGoesStraightThrough() throws {
+        let app = makeApp()
+        try type("hello", into: app)
+        let enter = try keyEvent(character: "\r", keyCode: CGKeyCode(kVK_Return))
+        XCTAssertTrue(app.testHandleKeyEvent(type: .keyDown, event: enter)?.takeUnretainedValue() === enter)
+        XCTAssertEqual(app.testQueuedEventsCount(), 0)
+    }
+
+    // A word whose start we didn't see is checked in the field first; Return
+    // isn't held forever when there is no field to check.
+    func testReturnIsNotStuckAfterAWordWithUnknownStart() throws {
+        let app = makeApp()
+        _ = app.testHandleKeyEvent(type: .leftMouseDown, event: try mouseDownEvent())
+        try type("ghbdsn", into: app)
+        let enter = try keyEvent(character: "\r", keyCode: CGKeyCode(kVK_Return))
+        _ = app.testHandleKeyEvent(type: .keyDown, event: enter)
+        let next = try keyEvent(character: "f")
+        XCTAssertTrue(app.testHandleKeyEvent(type: .keyDown, event: next)?.takeUnretainedValue() === next)
+        XCTAssertEqual(app.testQueuedEventsCount(), 0)
+    }
+
     // A shifted punctuation key that types a letter in the other layout stays punctuation.
     func testPunctuationIsNotConvertedIntoALetter() throws {
         let app = makeApp()

@@ -59,8 +59,17 @@ final class AppCoordinator: NSObject {
     private let eventTapController = EventTapController()
     private let syntheticEventUserData: Int64 = 0x4C42_5359_4E54 // "LBSYNT"
     private var isSynthesizing = false {
-        didSet { if !isSynthesizing { pumpQueuedKeys() } }
+        didSet {
+            if !isSynthesizing {
+                isHoldingKeyForEdit = false
+                pumpQueuedKeys()
+            }
+        }
     }
+    /// Return is held back while the word before it is corrected
+    /// (`holdKeyForEdit`); the hold ends with that edit.
+    private var isHoldingKeyForEdit = false
+    private var keyHoldGeneration = 0
     /// Tags held keys we post back, so they are buffered like typing but
     /// recognised as ours when they return through the tap.
     private let replayEventUserData: Int64 = 0x4C42_5250_4C59 // "LBRPLY"
@@ -538,6 +547,32 @@ final class AppCoordinator: NSObject {
         }
     }
 
+    /// Holds Return back until the word before it is corrected. Chat apps
+    /// send the message on Return, so an edit made after it came too late:
+    /// "ghbdsn⏎" went out unconverted in Telegram. The key is replayed once
+    /// the edit is done, and counted as typed then.
+    private func holdKeyForEdit(_ event: CGEvent) {
+        noteTypedCharacters(-1)
+        // It is the oldest key not yet in the text: keys typed after it wait behind it.
+        enqueueQueuedEvent(event, atFront: true)
+        isSynthesizing = true
+        isHoldingKeyForEdit = true
+        keyHoldGeneration += 1
+        let generation = keyHoldGeneration
+        // Never keep the keyboard waiting on an edit that didn't finish.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            guard self.isHoldingKeyForEdit, generation == self.keyHoldGeneration else { return }
+            self.dlog("[QUEUE] edit before a held key didn't finish; letting it go")
+            self.releaseHeldKey()
+        }
+    }
+
+    /// Ends a hold from `holdKeyForEdit`, replaying the held key.
+    private func releaseHeldKey() {
+        guard isHoldingKeyForEdit else { return }
+        isSynthesizing = false
+    }
+
     private var hasQueuedKeys: Bool {
         queuedEventsLock.lock(); defer { queuedEventsLock.unlock() }
         return !queuedEvents.isEmpty
@@ -783,7 +818,8 @@ final class AppCoordinator: NSObject {
             let boundary: UnicodeScalar? = specialBoundary ? nil : scalar
             dlog("[KEY] boundary before process buffer=\(wordParser.buffer) scalar=\(scalar)")
             let endsWord = !wordParser.buffer.isEmpty
-            let replaced = processBufferedWordIfNeeded(keepFollowingBoundary: specialBoundary, boundary: boundary)
+            let replaced = processBufferedWordIfNeeded(keepFollowingBoundary: specialBoundary, boundary: boundary,
+                                                       holding: isReturn ? event : nil)
             dlog("[KEY] boundary after process buffer=\(wordParser.buffer)")
             // We watched this boundary land, so the next word's start is known.
             textBeforeWordUnknown = false
@@ -791,7 +827,8 @@ final class AppCoordinator: NSObject {
             if endsWord { bumpWordsAhead() }
 
             if specialBoundary {
-                return Unmanaged.passUnretained(event)
+                // A held Return comes back once the word before it is corrected.
+                return isReturn && replaced ? nil : Unmanaged.passUnretained(event)
             }
 
             if !replaced {
@@ -885,7 +922,10 @@ final class AppCoordinator: NSObject {
 
     // MARK: - Process a completed word
 
-    private func processBufferedWordIfNeeded(keepFollowingBoundary: Bool = false, boundary: UnicodeScalar? = nil) -> Bool {
+    /// - Parameter key: Return, to hold back while the word is corrected
+    ///   (`holdKeyForEdit`). The result is then true when it was held.
+    private func processBufferedWordIfNeeded(keepFollowingBoundary: Bool = false, boundary: UnicodeScalar? = nil,
+                                             holding key: CGEvent? = nil) -> Bool {
         guard !wordParser.buffer.isEmpty else { return false }
         dlog("[PROC] entry buffer=\(wordParser.buffer)")
         defer { wordParser.clear() }
@@ -911,12 +951,21 @@ final class AppCoordinator: NSObject {
         let boundaryInSourceLayout = layoutIsLatin == (source == .latin)
         if textBeforeWordUnknown {
             textBeforeWordUnknown = false
+            if let key { holdKeyForEdit(key) }
             processIfWholeWordLater(wordParser.buffer, typedIn: source, boundary: boundary,
-                                    boundaryInSourceLayout: boundaryInSourceLayout, typedMark: typedChars)
-            return false
+                                    boundaryInSourceLayout: boundaryInSourceLayout,
+                                    keyHeld: key != nil, typedMark: typedChars)
+            return key != nil
         }
 
         let (core, trailing, decision) = decider.decide(token: wordParser.buffer, typedIn: source)
+        if let key, decision.replacesWord {
+            // The word is edited with nothing after it yet; Return follows.
+            holdKeyForEdit(key)
+            return act(on: decision, core: core, trailing: trailing, source: source,
+                       keepFollowingBoundary: false, boundary: nil,
+                       boundaryInSourceLayout: boundaryInSourceLayout, typedMark: typedChars)
+        }
         return act(on: decision, core: core, trailing: trailing, source: source,
                    keepFollowingBoundary: keepFollowingBoundary, boundary: boundary,
                    boundaryInSourceLayout: boundaryInSourceLayout, typedMark: typedChars)
@@ -1014,27 +1063,35 @@ final class AppCoordinator: NSObject {
     /// boundary, read the field and decide only if the buffered text really is
     /// a whole word there. Without a readable field it stays untouched.
     private func processIfWholeWordLater(_ token: String, typedIn source: KeyboardLayoutConverter.Script,
-                                         boundary: UnicodeScalar?, boundaryInSourceLayout: Bool, typedMark: Int) {
+                                         boundary: UnicodeScalar?, boundaryInSourceLayout: Bool,
+                                         keyHeld: Bool = false, typedMark: Int) {
         if isRunningUnitTests || testSimulationMode {
             dlog("[PROC] skip: word start unknown")
+            if keyHeld { releaseHeldKey() }
             return
         }
         // Some apps (Word, Telegram) show the last keys in their field a
         // little late: look once more before giving up on the word.
         func check(after delay: Double, retry: Bool) {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                guard let el = self.axFocusedElement() else { return self.dlog("[PROC] skip: word start unknown, no AX") }
+                func skip(_ reason: String) {
+                    self.dlog("[PROC] skip: \(reason)")
+                    if keyHeld { self.releaseHeldKey() }
+                }
+                guard let el = self.axFocusedElement() else { return skip("word start unknown, no AX") }
                 let target = AXTextTarget(element: el)
                 guard let text = target.text, let sel = target.selection, sel.length == 0,
                       WordReplacementPlanner.isWholeWord(token, beforeCaret: sel.location, in: text as NSString) else {
                     if retry { return check(after: Timing.fieldCatchUp, retry: false) }
-                    return self.dlog("[PROC] skip: \(token) is not a whole word in the field")
+                    return skip("\(token) is not a whole word in the field")
                 }
                 let (core, trailing, decision) = self.decider.decide(token: token, typedIn: source)
-                // The boundary already went through to the app.
-                _ = self.act(on: decision, core: core, trailing: trailing, source: source,
-                             keepFollowingBoundary: true, boundary: boundary,
-                             boundaryInSourceLayout: boundaryInSourceLayout, typedMark: typedMark)
+                // The boundary already went through to the app — unless it is
+                // a held Return, which follows the edit.
+                let replaced = self.act(on: decision, core: core, trailing: trailing, source: source,
+                                        keepFollowingBoundary: !keyHeld, boundary: keyHeld ? nil : boundary,
+                                        boundaryInSourceLayout: boundaryInSourceLayout, typedMark: typedMark)
+                if keyHeld && !replaced { self.releaseHeldKey() }
             }
         }
         check(after: Timing.commitDelay, retry: true)
@@ -1426,6 +1483,7 @@ final class AppCoordinator: NSObject {
             }
             rememberBlindUndo(original: oldWord, corrected: newWord, restoreLangPrefix: restoreLangPrefix, wordsAhead: initialUndoWordsAhead)
             finishUndo(charsAfter: trailing.count + (typedBoundary ? 1 : 0))
+            releaseHeldKey()
             return
         }
         #endif
@@ -1446,6 +1504,7 @@ final class AppCoordinator: NSObject {
                                              boundaryToInsert: boundaryToInsert) {
                 self.dlog("[REPLACE] AX edit applied: \(oldWord + trailing) → \(newWord + trailing)")
                 finishUndo(charsAfter: typedBoundary ? 1 : 0)   // trailing is part of the record
+                self.releaseHeldKey()   // a held Return goes out after the edit
                 // The text edit needed no layout switch; switch only so the user
                 // continues typing in the target layout (UX).
                 let switchTo = self.layoutID(forLanguagePrefix: targetLangPrefix) ?? self.otherLayoutID()
