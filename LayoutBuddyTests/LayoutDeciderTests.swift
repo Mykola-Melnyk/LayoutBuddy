@@ -63,6 +63,56 @@ final class LayoutDeciderTests: XCTestCase {
         XCTAssertEqual(decider.decide("D", typedIn: .latin), .ambiguous("В"))
     }
 
+    // Punctuation inside a Latin word isn't English, but domains, file names
+    // and code aren't Ukrainian either — only real Ukrainian words convert.
+    func testDomainsFileNamesAndCodeAreNotConverted() {
+        for word in ["gmail.com", "google.com", "ukr.net", "file.txt", "index.html", "e.g", "i.e", "arr[i]", "a.m"] {
+            XCTAssertEqual(decider.decide(word, typedIn: .latin), .keep, word)
+        }
+    }
+
+    func testUkrainianWordsWithPunctuationKeysStillConvert() {
+        for word in ["люди", "сюди", "охоче", "будь", "жовтий", "їжа", "хліб", "заходи", "дякую", "тюрма", "вежа"] {
+            let typed = KeyboardLayoutConverter.convert(word, from: .cyrillic, to: .latin)
+            XCTAssertEqual(decider.decide(typed, typedIn: .latin), .convert(word), typed)
+        }
+    }
+
+    func testTwoInitialCapitalsAreFixedInTheRightLayout() {
+        XCTAssertEqual(decider.decide("ПЕрших", typedIn: .cyrillic), .fixCase("Перших"))
+        XCTAssertEqual(decider.decide("THese", typedIn: .latin), .fixCase("These"))
+    }
+
+    func testTwoInitialCapitalsDoNotBlockConversion() {
+        // Used to be skipped as an "identifier" because of the inner capital.
+        XCTAssertEqual(decider.decide("GHbdsn", typedIn: .latin), .convert("Привіт"))
+    }
+
+    func testTwoInitialCapitalsLeaveAcronymsAlone() {
+        for word in ["IDs", "PCs", "URLs", "iPhone", "macOS", "USA", "ID"] {
+            XCTAssertNil(LayoutDecider.fixingTwoInitialCapitals(word), word)
+        }
+        XCTAssertEqual(decider.decide("IDs", typedIn: .latin), .keep)
+    }
+
+    func testTwoInitialCapitalsOnlyFixKnownWords() {
+        for word in ["OAuth", "CMake", "VMware", "IPython", "IPsec", "DBus", "MBps", "GBps", "KBps"] {
+            XCTAssertEqual(decider.decide(word, typedIn: .latin), .keep, word)
+        }
+    }
+
+    func testTwoInitialCapitalsRespectTheUserDictionary() {
+        var decider = LayoutDecider()
+        decider.isUserWord = { word, script in word == "THese" && script == .latin }
+        XCTAssertEqual(decider.decide("THese", typedIn: .latin), .keep)
+    }
+
+    func testTwoInitialCapitalsCanBeTurnedOff() {
+        var decider = LayoutDecider()
+        decider.fixesTwoInitialCapitals = { false }
+        XCTAssertEqual(decider.decide("ПЕрших", typedIn: .cyrillic), .keep)
+    }
+
     /// The decider runs inside the event tap: it must stay far below the
     /// time it takes to type a key.
     func testDecisionIsFastEnoughForTheEventTap() {

@@ -16,6 +16,7 @@ final class MenuBarController: NSObject {
     var onForceCorrectLastWord: (() -> Void)?
     var onCorrectLastAmbiguousWord: (() -> Void)?
     var onUndoLastCorrection: (() -> Void)?
+    var onConvertSelection: (() -> Void)?
 
     private var menu: NSMenu?
     private var isConversionOn = true
@@ -119,6 +120,11 @@ final class MenuBarController: NSObject {
             applyKeyEquivalent(forceItem, from: preferences.forceCorrectHotkey)
             menu.addItem(forceItem)
 
+            let selectionItem = NSMenuItem(title: "Convert selected text", action: #selector(convertSelection), keyEquivalent: "")
+            selectionItem.target = self
+            applyKeyEquivalent(selectionItem, from: preferences.convertSelectionHotkey)
+            menu.addItem(selectionItem)
+
             let undoItem = NSMenuItem(title: "Undo last correction", action: #selector(undoLastCorrection), keyEquivalent: "")
             undoItem.target = self
             applyKeyEquivalent(undoItem, from: preferences.undoCorrectionHotkey)
@@ -199,6 +205,10 @@ final class MenuBarController: NSObject {
 
     @objc private func convertLastAmbiguousWord() {
         onCorrectLastAmbiguousWord?()
+    }
+
+    @objc private func convertSelection() {
+        onConvertSelection?()
     }
 
     @objc private func undoLastCorrection() {

@@ -92,11 +92,14 @@ private struct DictionaryColumn: View {
 
 private struct GeneralSettingsView: View {
     @AppStorage("PlaySoundAtLayoutConversion") private var playSoundAtConversion = true
+    @AppStorage(LayoutPreferences.fixTwoInitialCapitalsKey) private var fixTwoInitialCapitals = true
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
         VStack(alignment: .leading) {
             Toggle("Play sound at layout conversion", isOn: $playSoundAtConversion)
+                .toggleStyle(.checkbox)
+            Toggle("Fix two capitals at the start of a word (ПЕрших → Перших)", isOn: $fixTwoInitialCapitals)
                 .toggleStyle(.checkbox)
             Toggle("Launch LayoutBuddy at login", isOn: $launchAtLogin)
                 .toggleStyle(.checkbox)
@@ -117,6 +120,7 @@ private struct ShortcutsSettingsView: View {
     @State private var convertHotkey = LayoutPreferences().convertHotkey
     @State private var forceCorrectHotkey = LayoutPreferences().forceCorrectHotkey
     @State private var undoCorrectionHotkey = LayoutPreferences().undoCorrectionHotkey
+    @State private var convertSelectionHotkey = LayoutPreferences().convertSelectionHotkey
     private let prefs = LayoutPreferences()
 
     var body: some View {
@@ -145,6 +149,15 @@ private struct ShortcutsSettingsView: View {
                 HotkeyRecorder(hotkey: $undoCorrectionHotkey)
                     .frame(width: 160)
             }
+            HStack {
+                Text("Convert selected text")
+                Spacer()
+                HotkeyRecorder(hotkey: $convertSelectionHotkey)
+                    .frame(width: 160)
+            }
+            Text("Also in the LayoutBuddy menu, and on right-click → Services → LayoutBuddy: Convert Layout.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Spacer()
         }
         .onChange(of: toggleHotkey) { _, newValue in
@@ -158,6 +171,9 @@ private struct ShortcutsSettingsView: View {
         }
         .onChange(of: undoCorrectionHotkey) { _, newValue in
             prefs.undoCorrectionHotkey = newValue
+        }
+        .onChange(of: convertSelectionHotkey) { _, newValue in
+            prefs.convertSelectionHotkey = newValue
         }
     }
 }

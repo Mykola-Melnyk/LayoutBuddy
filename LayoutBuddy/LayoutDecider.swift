@@ -13,12 +13,17 @@ struct LayoutDecider {
         case convert(String)
         /// Both readings are plausible: leave it, but let the hotkey fix it.
         case ambiguous(String)
+        /// Right layout, but Shift was held a letter too long ("ПЕрших"):
+        /// replace with this spelling and keep the layout.
+        case fixCase(String)
     }
 
     var english: LanguageModel = .english
     var ukrainian: LanguageModel = .ukrainian
     /// The user's own word lists, which count as known words.
     var isUserWord: (String, Script) -> Bool = { _, _ in false }
+    /// Whether to fix two capitals at the start of a word (a Settings toggle).
+    var fixesTwoInitialCapitals: () -> Bool = { true }
     /// How much more language-like (mean log-probability per letter) the
     /// converted word must be before an unknown word is converted. Calibrated
     /// with `ReplayCorpusTests`: at 1.0, 0.02% of correctly typed unseen words
@@ -26,9 +31,14 @@ struct LayoutDecider {
     /// jargon like "lgtm".
     var minimumGain: Double = 1.0
 
-    /// Keys that type punctuation on the Latin layout but letters (х ї ж б ю)
-    /// on the Ukrainian one. Inside a Latin word they can't be English.
-    private static let ukrainianLetterKeys = Set<Character>("[];,.")
+    /// Keys that type punctuation on the Latin layout but frequent letters
+    /// (х ї ж б ю) on the Ukrainian one. Inside a Latin word they can't be
+    /// English, so the word converts outright. The backtick and backslash
+    /// (ґ and the apostrophe on Ukrainian-PC) also belong to the word but are
+    /// left to the usual checks: they turn up in code and Markdown.
+    private static func isUkrainianLetterKey(_ c: Character) -> Bool {
+        "[];,.".contains(c) && KeyboardLayoutConverter.isLatinLetterKey(c)
+    }
     private static let trailingPunctuation = Set<Character>(".,;")
     private static let contractionSuffixes: Set<String> = ["'s", "'t", "'re", "'ve", "'ll", "'d", "'m"]
     private static let singleLetterWords: [Script: Set<String>] = [
@@ -41,6 +51,8 @@ struct LayoutDecider {
     /// layout ("lzre." is "дякую"). Prefer the letter reading when it yields a
     /// known word; otherwise treat them as punctuation and decide the core.
     func decide(token: String, typedIn source: Script) -> (core: String, trailing: String, decision: Decision) {
+        // A word the user keeps as typed (e.g. learned from an undo) is judged whole.
+        if isUserWord(token, source) { return (token, "", decide(token, typedIn: source)) }
         let core = String(token.reversed().drop(while: Self.trailingPunctuation.contains).reversed())
         let trailing = String(token.dropFirst(core.count))
         if !trailing.isEmpty, !core.isEmpty, source == .latin {
@@ -56,6 +68,31 @@ struct LayoutDecider {
     ///   - word: the typed word, trailing punctuation already removed.
     ///   - source: the script it was typed in.
     func decide(_ word: String, typedIn source: Script) -> Decision {
+        // "ПЕрших" / "GHbdsn": decide on the intended spelling. If the layout
+        // was right, only the capitals need fixing — and only into a word we
+        // know: "OAuth", "CMake", "MBps" are meant that way. The user's own
+        // words (learned from an undo) stay as typed.
+        if fixesTwoInitialCapitals(), !isUserWord(word, source), let fixed = Self.fixingTwoInitialCapitals(word) {
+            switch layoutDecision(fixed, typedIn: source) {
+            case .convert(let converted): return .convert(converted)
+            case .keep, .ambiguous, .fixCase:
+                if knows(fixed, in: source) { return .fixCase(fixed) }
+            }
+        }
+        return layoutDecision(word, typedIn: source)
+    }
+
+    /// "ПЕрших" → "Перших": the first two letters capital and at least two
+    /// lowercase letters after them, so "IDs", "PCs" and "URLs" stay as typed.
+    static func fixingTwoInitialCapitals(_ word: String) -> String? {
+        let chars = Array(word)
+        guard chars.count >= 4, chars[0].isLetter, chars[0].isUppercase, chars[1].isLetter, chars[1].isUppercase else { return nil }
+        let rest = chars.dropFirst(2)
+        guard !rest.contains(where: \.isUppercase), rest.filter(\.isLowercase).count >= 2 else { return nil }
+        return String(chars[0]) + chars[1].lowercased() + String(rest)
+    }
+
+    private func layoutDecision(_ word: String, typedIn source: Script) -> Decision {
         let target: Script = source == .latin ? .cyrillic : .latin
         let converted = KeyboardLayoutConverter.convert(word, from: source, to: target)
         guard !word.isEmpty, !converted.isEmpty, converted != word else { return .keep }
@@ -63,8 +100,16 @@ struct LayoutDecider {
         // getValue, iPhone, McDonald: identifiers and brands, not layout slips.
         if hasInnerCapital(word) { return .keep }
 
-        if source == .latin, word.contains(where: Self.ukrainianLetterKeys.contains) {
-            return converted.unicodeScalars.allSatisfy(Self.isCyrillicLetter) ? .convert(converted) : .keep
+        // The user's own words win over every rule below.
+        if isUserWord(word, source) { return knows(converted, in: target) ? .ambiguous(converted) : .keep }
+
+        if source == .latin, word.contains(where: Self.isUkrainianLetterKey) {
+            // Punctuation inside a Latin word rules out English — but domains,
+            // file names and code ("gmail.com", "e.g", "arr[i]") aren't
+            // Ukrainian either. Convert only to something that reads as one.
+            guard converted.unicodeScalars.allSatisfy(Self.isCyrillicLetterOrApostrophe) else { return .keep }
+            if knows(converted, in: target) { return .convert(converted) }
+            return gain(word, from: source, to: converted, in: target) >= minimumGain ? .convert(converted) : .keep
         }
 
         switch (knows(word, in: source), knows(converted, in: target)) {
@@ -122,7 +167,7 @@ struct LayoutDecider {
         return letters.count >= 2 && letters.allSatisfy(\.isUppercase)
     }
 
-    private static func isCyrillicLetter(_ s: UnicodeScalar) -> Bool {
-        (0x0400...0x04FF).contains(s.value)
+    private static func isCyrillicLetterOrApostrophe(_ s: UnicodeScalar) -> Bool {
+        (0x0400...0x04FF).contains(s.value) || "ʼ’'".unicodeScalars.contains(s)
     }
 }

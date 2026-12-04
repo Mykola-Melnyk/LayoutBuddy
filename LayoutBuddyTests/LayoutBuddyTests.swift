@@ -44,11 +44,46 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.convert(cyr, from: "uk", to: "en"), typed)
     }
 
-    func testGheWithUpturnKeyMapping() {
+    // Ukrainian-PC (as macOS ships it): ґ is on the backtick key and the
+    // apostrophe ʼ on the backslash key.
+    func testGheAndApostropheKeyMapping() {
         let app = makeApp()
 
-        XCTAssertEqual(app.convert("\\", from: "en", to: "uk"), "ґ")
-        XCTAssertEqual(app.convert("ґ", from: "uk", to: "en"), "\\")
+        XCTAssertEqual(app.convert("`", from: "en", to: "uk"), "ґ")
+        XCTAssertEqual(app.convert("ґ", from: "uk", to: "en"), "`")
+        XCTAssertEqual(app.convert("g\\znm", from: "en", to: "uk"), "пʼять")
+        XCTAssertEqual(app.convert("п’ять", from: "uk", to: "en"), "g\\znm")   // typographic apostrophe too
+    }
+
+    func testFlipLayoutOfASelection() throws {
+        let typed = try XCTUnwrap(KeyboardLayoutConverter.flipLayout(of: "Ghbdsn/ Zr cghfdb&"))
+        XCTAssertEqual(typed.text, "Привіт. Як справи?")
+        XCTAssertEqual(typed.to, .cyrillic)
+        // Flipping twice gives the original back.
+        XCTAssertEqual(KeyboardLayoutConverter.flipLayout(of: typed.text)?.text, "Ghbdsn/ Zr cghfdb&")
+        XCTAssertEqual(KeyboardLayoutConverter.flipLayout(of: "руддщ цщкдв")?.text, "hello world")
+        XCTAssertNil(KeyboardLayoutConverter.flipLayout(of: "123 - 456"))
+    }
+
+    func testShiftedPunctuationMapsToTheSameKey() {
+        let app = makeApp()
+
+        XCTAssertEqual(app.convert("?", from: "en", to: "uk"), ",")
+        XCTAssertEqual(app.convert("/", from: "en", to: "uk"), ".")
+        XCTAssertEqual(app.convert("&$^#@", from: "en", to: "uk"), "?;:№\"")
+        XCTAssertEqual(app.convert(",", from: "uk", to: "en"), "?")
+        XCTAssertEqual(app.convert("{Ghbdsn}", from: "en", to: "uk"), "ХПривітЇ")
+    }
+
+    // The table read from the installed layouts matches the built-in one.
+    func testKeyMapReadFromInstalledLayoutsMatchesBuiltIn() throws {
+        guard let map = KeyMapBuilder.keyMap(latinLayoutID: "com.apple.keylayout.ABC",
+                                             cyrillicLayoutID: "com.apple.keylayout.Ukrainian-PC") else {
+            throw XCTSkip("ABC / Ukrainian-PC layouts not installed")
+        }
+        let builtIn = KeyboardLayoutConverter.KeyMap.ukrainianPC
+        XCTAssertEqual(map.latinToCyrillic, builtIn.latinToCyrillic)
+        XCTAssertEqual(map.latinLetterKeys, builtIn.latinLetterKeys)
     }
 
     func testUnmappedCharactersPassThroughUnchanged() {
@@ -476,6 +511,189 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertTrue(app.testConversionOn)
     }
 
+    // "lzre.?" typed on ABC is "дякую," on Ukrainian-PC: the key that ended
+    // the word converts with it.
+    func testPunctuationAfterAConvertedWordConvertsToo() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = true   // "." is the ю key only on the Latin layout
+        try type("lzre.", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: "?"))
+        XCTAssertEqual(app.testCapturedText(), "дякую,")
+    }
+
+    func testPunctuationAfterAConvertedEnglishWordConvertsToo() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = false  // typing Cyrillic: the Ukrainian layout is live
+        try type("руддщ", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: ","))
+        XCTAssertEqual(app.testCapturedText(), "hello?")
+    }
+
+    // A punctuation key typed after switching layouts by hand is meant as typed.
+    func testPunctuationTypedAfterALayoutSwitchIsKept() throws {
+        let app = makeApp()
+        try type("ghbdsn", into: app)
+        app.testLatinLayoutOverride = false   // the user switched to Ukrainian before the comma
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: ","))
+        XCTAssertEqual(app.testCapturedText(), "привіт,")
+    }
+
+    // A shifted punctuation key that types a letter in the other layout stays punctuation.
+    func testPunctuationIsNotConvertedIntoALetter() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = true
+        try type("ghbdsn", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: ":"))
+        XCTAssertEqual(app.testCapturedText(), "привіт:")
+    }
+
+    // Undo restores the punctuation key as typed, not as converted.
+    func testUndoBringsBackTheTypedPunctuation() throws {
+        let prefs = LayoutPreferences(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let app = makeApp(preferences: prefs)
+        app.testLatinLayoutOverride = true
+        try type("lzre.", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: "?"))
+        XCTAssertEqual(app.testCapturedText(), "дякую,")
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try undoEvent(prefs))
+        XCTAssertEqual(app.testCapturedText(), "lzre.?")
+    }
+
+    // Keystroke edits know exactly how far the caret moved: a few characters
+    // typed after a correction are fine, more put it out of reach.
+    func testKeystrokeUndoStaysWithinReach() throws {
+        for (typedAfter, expected) in [("12", "csv "), ("1234", "сім ")] {
+            let prefs = LayoutPreferences(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+            let app = makeApp(preferences: prefs)
+            try type("csv ", into: app)
+            XCTAssertEqual(app.testCapturedText(), "сім ")
+            try type(typedAfter, into: app)
+            _ = app.testHandleKeyEvent(type: .keyDown, event: try undoEvent(prefs))
+            XCTAssertEqual(app.testCapturedText(), expected, typedAfter)
+        }
+    }
+
+    // Undoing a capitals fix ("OAuth") keeps the word as typed from then on.
+    func testUndoingACapitalsFixLearnsTheWord() throws {
+        let prefs = LayoutPreferences(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let dict = UserDictionary(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let app = makeApp(preferences: prefs, dictionary: dict)
+        try type("THese ", into: app)
+        XCTAssertEqual(app.testCapturedText(), "These ")
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try undoEvent(prefs))
+        XCTAssertEqual(app.testCapturedText(), "THese ")
+        app.testDocumentText = ""
+        try type("THese ", into: app)
+        XCTAssertEqual(app.testCapturedText(), "")   // left as typed this time
+    }
+
+    func testTwoInitialCapitalsAreFixedWithoutAConversion() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = false
+        try type("ПЕрших", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "Перших ")
+    }
+
+    // Undoing an automatic correction keeps that word as typed from then on.
+    func testUndoingAnAutomaticCorrectionLearnsTheWord() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let dict = UserDictionary(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let prefs = LayoutPreferences(defaults: defaults)
+        let app = makeApp(preferences: prefs, dictionary: dict)
+
+        try type("csv", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "сім ")
+        let undo = try keyEvent(keyCode: prefs.undoCorrectionHotkey.keyCode,
+                                flags: CGEventFlags(rawValue: UInt64(prefs.undoCorrectionHotkey.modifiers.rawValue)))
+        _ = app.testHandleKeyEvent(type: .keyDown, event: undo)
+        XCTAssertEqual(app.testCapturedText(), "csv ")
+        XCTAssertTrue(dict.contains("csv", languagePrefix: "en"))
+
+        app.testDocumentText = ""
+        try type("csv", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "")   // left as typed this time
+    }
+
+    // A learned word with Ukrainian-letter keys ("lzre.") isn't forced through either.
+    func testLearnedWordBeatsTheLetterKeyRule() throws {
+        let dict = UserDictionary(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        dict.add("lzre.", to: [.english])
+        let app = makeApp(dictionary: dict)
+        app.testLatinLayoutOverride = true
+        try type("lzre.", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "")
+    }
+
+    // Undoing a fix the user asked for (ambiguous word) teaches nothing.
+    func testUndoingAManualFixLearnsNothing() throws {
+        let dict = UserDictionary(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let app = makeApp(dictionary: dict)
+        app.testDocumentText = "the "
+        app.testPushAmbiguity(original: "the", converted: "еру", targetLangPrefix: "uk", wordsAhead: 0)
+        app.testApplyMostRecentAmbiguitySynchronously()
+        app.testUndoLastCorrectionSynchronously()
+        XCTAssertFalse(dict.contains("the", languagePrefix: "en"))
+    }
+
+    // An address typed on the Ukrainian layout: "ьнлщдф" + the quote that
+    // sits where "@" is becomes "mykola@", and the domain typed after the
+    // layout switch is left alone (it used to become "пьфшдюсщь").
+    func testEmailTypedOnTheUkrainianLayoutKeepsItsDomain() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = false
+        try type("ьнлщдф", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: "\""))
+        XCTAssertEqual(app.testCapturedText(), "mykola@")
+
+        app.testLatinLayoutOverride = true
+        try type("gmail.com", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "mykola@")
+    }
+
+    func testConvertSelectionHotkeyFlipsTheSelection() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = LayoutPreferences(defaults: defaults)
+        let app = makeApp(preferences: prefs)
+        app.testSelectedText = "Ghbdsn? zr"
+
+        let hotkey = try keyEvent(keyCode: prefs.convertSelectionHotkey.keyCode,
+                                  flags: CGEventFlags(rawValue: UInt64(prefs.convertSelectionHotkey.modifiers.rawValue)))
+        XCTAssertNil(app.testHandleKeyEvent(type: .keyDown, event: hotkey))
+        XCTAssertEqual(app.testSelectedText, "Привіт, як")
+        _ = app.testHandleKeyEvent(type: .keyDown, event: hotkey)
+        XCTAssertEqual(app.testSelectedText, "Ghbdsn? zr")
+    }
+
+    // Right-click → Services → "LayoutBuddy: Convert Layout" returns the
+    // converted selection on the same pasteboard.
+    func testConvertLayoutServiceReturnsTheConvertedText() {
+        let app = makeApp()
+        let pb = NSPasteboard(name: NSPasteboard.Name("LayoutBuddyTests-\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+        pb.clearContents()
+        pb.setString("Ghbdsn/ Zr cghfdb&", forType: .string)
+        app.convertLayoutService(pb, userData: nil, error: nil)
+        XCTAssertEqual(pb.string(forType: .string), "Привіт. Як справи?")
+    }
+
+    func testPunctuationAfterAKeptWordStaysAsTyped() throws {
+        let app = makeApp()
+        try type("hello", into: app)
+        let question = try keyEvent(character: "?")
+        let returned = app.testHandleKeyEvent(type: .keyDown, event: question)?.takeUnretainedValue()
+        XCTAssertTrue(returned === question)
+        XCTAssertEqual(app.testCapturedText(), "")
+    }
+
     func testUAWordFollowedByExclamationConvertsAndKeepsPunctuation() throws {
         let app = makeApp()
 
@@ -517,6 +735,68 @@ final class LayoutBuddyTests: XCTestCase {
 
         XCTAssertNil(result)
         XCTAssertEqual(app.testCapturedText(), "цщклі!")
+    }
+
+    // Bug: with no ambiguous word, the hotkey reverted an older correction,
+    // stepping back word by word — the caret ran across the text and changed
+    // an unrelated word. Once another word is typed it must leave text alone.
+    func testConvertAmbiguousHotkeyLeavesOlderCorrectionAlone() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = LayoutPreferences(defaults: defaults)
+        let app = makeApp(preferences: prefs)
+
+        try type("цщклі", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: "!"))
+        XCTAssertEqual(app.testCapturedText(), "works!")
+        try type("hello ", into: app)
+        app.testDocumentText = "works! hello "
+
+        let event = try keyEvent(keyCode: prefs.convertHotkey.keyCode,
+                                 flags: CGEventFlags(rawValue: UInt64(prefs.convertHotkey.modifiers.rawValue)))
+        _ = app.testHandleKeyEvent(type: .keyDown, event: event)
+        XCTAssertEqual(app.testCapturedText(), "works! hello ")
+    }
+
+    // Punctuation after a correction isn't another word: the correction is
+    // still the last word, so the hotkey can still flip it back.
+    func testPunctuationDoesNotCountAsAWord() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = LayoutPreferences(defaults: defaults)
+        let app = makeApp(preferences: prefs)
+
+        try type("csv", into: app)
+        _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " "))
+        XCTAssertEqual(app.testCapturedText(), "сім ")
+        try type("- ", into: app)
+
+        let event = try keyEvent(keyCode: prefs.convertHotkey.keyCode,
+                                 flags: CGEventFlags(rawValue: UInt64(prefs.convertHotkey.modifiers.rawValue)))
+        _ = app.testHandleKeyEvent(type: .keyDown, event: event)
+        XCTAssertEqual(app.testCapturedText(), "csv ")
+    }
+
+    // An ambiguous word only reachable by keystrokes is dropped once more
+    // than one word follows it, instead of being "fixed" blind.
+    func testDistantKeystrokeOnlyAmbiguityIsDropped() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = LayoutPreferences(defaults: defaults)
+        let app = makeApp(preferences: prefs)
+        app.testDocumentText = "the "
+        app.testPushAmbiguity(original: "the", converted: "еру", targetLangPrefix: "uk", wordsAhead: 0)
+
+        try type("one two ", into: app)
+        app.testDocumentText = "the one two "
+
+        let event = try keyEvent(keyCode: prefs.convertHotkey.keyCode,
+                                 flags: CGEventFlags(rawValue: UInt64(prefs.convertHotkey.modifiers.rawValue)))
+        _ = app.testHandleKeyEvent(type: .keyDown, event: event)
+        XCTAssertEqual(app.testCapturedText(), "the one two ")
     }
 
     func testCursorNavigationClearsCurrentWordBuffer() throws {
@@ -653,6 +933,11 @@ final class LayoutBuddyTests: XCTestCase {
         for character in text {
             _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: character))
         }
+    }
+
+    private func undoEvent(_ prefs: LayoutPreferences) throws -> CGEvent {
+        try keyEvent(keyCode: prefs.undoCorrectionHotkey.keyCode,
+                     flags: CGEventFlags(rawValue: UInt64(prefs.undoCorrectionHotkey.modifiers.rawValue)))
     }
 
     private func keyEvent(character: Character? = nil, keyCode: CGKeyCode = 0, flags: CGEventFlags = []) throws -> CGEvent {
@@ -1026,6 +1311,11 @@ final class LayoutPreferencesTests: XCTestCase {
                        Hotkey(keyCode: CGKeyCode(kVK_ANSI_F), modifiers: [.control, .option, .command], display: "⌃⌥⌘F"))
         XCTAssertEqual(prefs.undoCorrectionHotkey,
                        Hotkey(keyCode: CGKeyCode(kVK_ANSI_Z), modifiers: [.control, .option, .command], display: "⌃⌥⌘Z"))
+        XCTAssertEqual(prefs.convertSelectionHotkey,
+                       Hotkey(keyCode: CGKeyCode(kVK_ANSI_S), modifiers: [.control, .option, .command], display: "⌃⌥⌘S"))
+        let all = [prefs.toggleHotkey, prefs.convertHotkey, prefs.forceCorrectHotkey,
+                   prefs.undoCorrectionHotkey, prefs.convertSelectionHotkey]
+        XCTAssertEqual(Set(all.map { "\($0.keyCode)-\($0.modifiers.rawValue)" }).count, all.count, "default hotkeys collide")
     }
 
     func testHotkeyPersistsAndRoundTrips() throws {

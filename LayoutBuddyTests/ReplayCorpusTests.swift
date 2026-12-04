@@ -114,7 +114,7 @@ final class ReplayCorpusTests: XCTestCase {
                 let label = "\(core) → \(meant)  [\(line.split(separator: "\t")[1])]"
 
                 switch decision {
-                case .keep:
+                case .keep, .fixCase:
                     if mistyped { outcome.missed.append(label) } else { outcome.kept += 1 }
                 case .ambiguous:
                     if mistyped { outcome.ambiguousFixable += 1 } else { outcome.ambiguousKept += 1 }
