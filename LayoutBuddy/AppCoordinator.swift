@@ -1861,10 +1861,17 @@ final class AppCoordinator: NSObject {
         // holding the user's keys and must keep holding them if this fails.
         let wasSynthesizing = isSynthesizing
         isSynthesizing = true
+        guard let settled = settleBeforeEdit(plan, on: target) else {
+            // The field changed in a way the plan can't follow: leave it to
+            // the caller's fallback, with the caret where it was.
+            _ = target.select(NSRange(location: plan.originalCaret, length: 0))
+            isSynthesizing = wasSynthesizing
+            return false
+        }
         // Replace just the word's range (not the whole field) so the app doesn't
         // yank the caret to the start.
-        let wrote = target.replace(plan.replacedRange, with: plan.replacement)
-        let confirmed = axEditTook { target.text == plan.newText }
+        let wrote = target.replace(settled.range, with: plan.replacement)
+        let confirmed = axEditTook { target.text == settled.expected }
         if !confirmed, let el = target.axElement, axWritesIgnored.insert(axPID(el)).inserted {
             dlog("[AX] writes not applied by pid \(axPID(el)) (reported \(wrote ? "success" : "failure")); using keystrokes there from now on")
         }
@@ -1888,6 +1895,34 @@ final class AppCoordinator: NSObject {
                            restoreLangPrefix: restoreLangPrefix)
         }
         return true
+    }
+
+    /// Selects the word to edit and returns its range and the text expected
+    /// after the edit. Selecting it can make the app commit a pending
+    /// autocorrection first: Telegram turned a selected "lzre" into "lore",
+    /// dropped the selection and inserted the replacement after it
+    /// ("loreдяку"). When the text changed only inside the word, the
+    /// autocorrected word is what gets replaced; any other change returns nil.
+    private func settleBeforeEdit(_ plan: WordReplacementPlanner.Plan,
+                                  on target: TextTarget) -> (range: NSRange, expected: String)? {
+        guard let before = target.text, target.select(plan.replacedRange),
+              let now = target.text else { return nil }
+        guard now != before else { return (plan.replacedRange, plan.newText) }
+        let old = before as NSString, new = now as NSString
+        let start = plan.replacedRange.location
+        let tailLength = old.length - NSMaxRange(plan.replacedRange)
+        let length = new.length - start - tailLength
+        guard length > 0,
+              new.substring(to: start) == old.substring(to: start),
+              new.substring(from: new.length - tailLength) == old.substring(from: NSMaxRange(plan.replacedRange))
+        else {
+            dlog("[AX] field changed when selecting the word; not editing")
+            return nil
+        }
+        let range = NSRange(location: start, length: length)
+        dlog("[AX] the app changed the word when it was selected (autocorrect?): \(old.substring(with: plan.replacedRange).debugDescription) → \(new.substring(with: range).debugDescription)")
+        guard target.select(range) else { return nil }
+        return (range, new.replacingCharacters(in: range, with: plan.replacement))
     }
 
     /// Replaces a *known* word sitting immediately before the caret in `target`
