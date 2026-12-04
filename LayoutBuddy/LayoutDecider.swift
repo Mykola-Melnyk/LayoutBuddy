@@ -16,6 +16,14 @@ struct LayoutDecider {
         /// Right layout, but Shift was held a letter too long ("ПЕрших"):
         /// replace with this spelling and keep the layout.
         case fixCase(String)
+
+        /// Whether acting on it edits the word right away.
+        var replacesWord: Bool {
+            switch self {
+            case .convert, .fixCase: return true
+            case .keep, .ambiguous: return false
+            }
+        }
     }
 
     var english: LanguageModel = .english

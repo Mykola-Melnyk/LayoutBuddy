@@ -293,6 +293,20 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(target.selection, NSRange(location: 10, length: 0))
     }
 
+    // Bug: selecting the word made Telegram commit its autocorrection
+    // ("lzre" → "lore") and the replacement landed after it: "loreдяку".
+    func testAutocorrectionCommittedOnSelectIsReplacedToo() {
+        let app = makeApp()
+        for corrected in ["lore", "lores"] {
+            let target = FakeTextTarget("привіт\nlzre", caret: 11)
+            target.autocorrectOnSelect = corrected
+            XCTAssertTrue(app.replaceWord(on: target, original: "lzre", converted: "дяку",
+                                          boundaryToInsert: nil, restoreLangPrefix: "en"), corrected)
+            XCTAssertEqual(target.text, "привіт\nдяку", corrected)
+            XCTAssertEqual(target.selection, NSRange(location: 11, length: 0), corrected)
+        }
+    }
+
     // Bug: the boundary was already in the field ("ghbdsn |"). A failed AX edit
     // left the caret before the space, so the fallback's step back over the
     // space landed before "n" and the result was "привітn".
@@ -536,6 +550,41 @@ final class LayoutBuddyTests: XCTestCase {
         app.testLatinLayoutOverride = false   // the user switched to Ukrainian before the comma
         _ = app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: ","))
         XCTAssertEqual(app.testCapturedText(), "привіт,")
+    }
+
+    // Chat apps send on Return: it must wait until the word before it is fixed.
+    func testReturnWaitsForTheWordBeforeIt() throws {
+        let app = makeApp()
+        try type("ghbdsn", into: app)
+        let enter = try keyEvent(character: "\r", keyCode: CGKeyCode(kVK_Return))
+        let returned = app.testHandleKeyEvent(type: .keyDown, event: enter)
+        XCTAssertNil(returned, "Return is held, then replayed after the edit")
+        XCTAssertEqual(app.testCapturedText(), "привіт")
+        // The hold is over: the next key isn't queued behind it.
+        let next = try keyEvent(character: "f")
+        XCTAssertTrue(app.testHandleKeyEvent(type: .keyDown, event: next)?.takeUnretainedValue() === next)
+        XCTAssertEqual(app.testQueuedEventsCount(), 0)
+    }
+
+    func testReturnAfterAWordThatStaysGoesStraightThrough() throws {
+        let app = makeApp()
+        try type("hello", into: app)
+        let enter = try keyEvent(character: "\r", keyCode: CGKeyCode(kVK_Return))
+        XCTAssertTrue(app.testHandleKeyEvent(type: .keyDown, event: enter)?.takeUnretainedValue() === enter)
+        XCTAssertEqual(app.testQueuedEventsCount(), 0)
+    }
+
+    // A word whose start we didn't see is checked in the field first; Return
+    // isn't held forever when there is no field to check.
+    func testReturnIsNotStuckAfterAWordWithUnknownStart() throws {
+        let app = makeApp()
+        _ = app.testHandleKeyEvent(type: .leftMouseDown, event: try mouseDownEvent())
+        try type("ghbdsn", into: app)
+        let enter = try keyEvent(character: "\r", keyCode: CGKeyCode(kVK_Return))
+        _ = app.testHandleKeyEvent(type: .keyDown, event: enter)
+        let next = try keyEvent(character: "f")
+        XCTAssertTrue(app.testHandleKeyEvent(type: .keyDown, event: next)?.takeUnretainedValue() === next)
+        XCTAssertEqual(app.testQueuedEventsCount(), 0)
     }
 
     // A shifted punctuation key that types a letter in the other layout stays punctuation.
@@ -973,6 +1022,9 @@ final class FakeTextTarget: TextTarget {
     var failWrite = false
     var lieOnReplace = false   // mimic an AX shim that reports success but doesn't apply the edit
     var applyButReportFailure = false   // mimic Telegram: applies the edit, returns an error
+    /// Mimic an app committing a pending autocorrection when the word is
+    /// selected: the selected text becomes this and the caret collapses after it.
+    var autocorrectOnSelect: String?
     private(set) var writeCount = 0
     private(set) var selectCount = 0
 
@@ -1015,8 +1067,16 @@ final class FakeTextTarget: TextTarget {
     }
 
     func select(_ range: NSRange) -> Bool {
-        caret = range
         selectCount += 1
+        if range.length > 0, let corrected = autocorrectOnSelect {
+            autocorrectOnSelect = nil
+            let mutable = content.mutableCopy() as! NSMutableString
+            mutable.replaceCharacters(in: range, with: corrected)
+            content = mutable
+            caret = NSRange(location: range.location + (corrected as NSString).length, length: 0)
+            return true
+        }
+        caret = range
         return true
     }
 }
