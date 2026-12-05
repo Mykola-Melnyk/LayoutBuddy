@@ -263,14 +263,33 @@ final class AppCoordinator: NSObject {
     }
     private var lastCorrectionUndo: CorrectionUndo?
 
-    /// Processes whose AX text writes reported success but didn't change the
-    /// text (Word, Chromium). Some apply them later, on top of our keystroke
-    /// fallback (Word ended up with "привіт  "), so for these apps we stop
-    /// writing via AX and go straight to keystrokes.
-    private var axWritesIgnored: Set<pid_t> = []
+    /// Fields whose AX text writes reported success but didn't change the
+    /// text (Word, Chromium web pages). Some apply them later, on top of our
+    /// keystroke fallback (Word ended up with "привіт  "), so for these we
+    /// stop writing via AX and go straight to keystrokes. Kept per process
+    /// and per kind of field: Chrome ignores writes to its web pages but not
+    /// to its own Save sheet, which then went unconverted.
+    private var axWritesIgnored: Set<AXWriteScope> = []
+
+    struct AXWriteScope: Hashable {
+        let pid: pid_t
+        /// A field inside web content (a browser page, an Electron app).
+        let isWebContent: Bool
+    }
+
+    private func axWriteScope(_ el: AXUIElement) -> AXWriteScope {
+        var names: CFArray?
+        AXUIElementCopyAttributeNames(el, &names)
+        return AXWriteScope(pid: axPID(el), isWebContent: Self.isWebContent(attributeNames: names as? [String] ?? []))
+    }
+
+    /// Chromium and WebKit expose these on elements of a web page only.
+    static func isWebContent(attributeNames: [String]) -> Bool {
+        attributeNames.contains("AXEditableAncestor") || attributeNames.contains("AXDOMIdentifier")
+    }
 
     private func axWritable(_ el: AXUIElement) -> Bool {
-        !axWritesIgnored.contains(axPID(el))
+        axWritesIgnored.isEmpty || !axWritesIgnored.contains(axWriteScope(el))
     }
 
     // MARK: - App lifecycle
@@ -1735,7 +1754,10 @@ final class AppCoordinator: NSObject {
 
     private func postSynthetic(_ event: CGEvent?) {
         guard let event = markSynthetic(event) else { return }
-        event.post(tap: .cgAnnotatedSessionEventTap)
+        // The session tap, not the annotated one: annotated events went to
+        // Chrome's window but never reached its Save sheet in front of it.
+        // Our own tap sees them and lets them through (they're tagged).
+        event.post(tap: .cgSessionEventTap)
         // Some apps drop key events that arrive in a burst: Telegram lost
         // whole words and spaces with no gap, and was clean from ~5 ms.
         usleep(Timing.syntheticKeyGap)
@@ -1972,8 +1994,9 @@ final class AppCoordinator: NSObject {
         // yank the caret to the start.
         let wrote = target.replace(settled.range, with: plan.replacement)
         let confirmed = axEditTook { target.text == settled.expected }
-        if !confirmed, let el = target.axElement, axWritesIgnored.insert(axPID(el)).inserted {
-            dlog("[AX] writes not applied by pid \(axPID(el)) (reported \(wrote ? "success" : "failure")); using keystrokes there from now on")
+        if !confirmed, let el = target.axElement {
+            let scope = axWriteScope(el)
+            if axWritesIgnored.insert(scope).inserted { dlog("[AX] writes not applied by pid \(scope.pid)\(scope.isWebContent ? " in web content" : "") (reported \(wrote ? "success" : "failure")); using keystrokes there from now on") }
         }
         guard confirmed else {
             // The word may be left selected; put the caret back exactly where

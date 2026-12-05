@@ -770,6 +770,18 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.testCapturedText(), "")
     }
 
+    func testWebFieldsAreToldApartFromNativeOnes() {
+        // Attribute names Chrome reported for a <textarea> on a page and for
+        // the name field of its Save sheet: AX writes failing in the first
+        // must not turn them off in the second.
+        let webTextArea = ["AXRole", "AXValue", "AXSelectedTextRange", "AXEditableAncestor",
+                           "AXHighestEditableAncestor", "AXDOMIdentifier", "AXDOMClassList"]
+        let saveSheetField = ["AXRole", "AXValue", "AXSelectedText", "AXSelectedTextRange",
+                              "AXPlaceholderValue", "AXIdentifier", "AXTitleUIElement"]
+        XCTAssertTrue(AppCoordinator.isWebContent(attributeNames: webTextArea))
+        XCTAssertFalse(AppCoordinator.isWebContent(attributeNames: saveSheetField))
+    }
+
     func testConvertSelectionHotkeyFlipsTheSelection() throws {
         let suiteName = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
