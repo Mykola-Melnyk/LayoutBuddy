@@ -1076,7 +1076,14 @@ final class AppCoordinator: NSObject {
             return key != nil
         }
 
-        let (core, trailing, decision) = decider.decide(token: wordParser.buffer, typedIn: source)
+        var (core, trailing, decision) = decider.decide(token: wordParser.buffer, typedIn: source)
+        // A shifted key typed right after a space, before the word ("<jylfhtyrj"),
+        // may be the word's capital letter ("Бондаренко").
+        if layoutIsLatin, !runEdited, run.count == wordParser.buffer.count + 1, run.hasSuffix(wordParser.buffer),
+           let first = run.first,
+           let withCapital = decider.decide(token: wordParser.buffer, afterShiftedKey: first, typedIn: source) {
+            (core, trailing, decision) = withCapital
+        }
         if let key, decision.replacesWord {
             // The word is edited with nothing after it yet; Return follows.
             holdKeyForEdit(key)
