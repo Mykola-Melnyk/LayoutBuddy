@@ -770,6 +770,24 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.testCapturedText(), "")
     }
 
+    func testShiftedKeyBeforeAMistypedWordBecomesItsCapital() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = true
+        try type("<jylfhtyrj", into: app)
+        let space = try keyEvent(character: " ")
+        XCTAssertNil(app.testHandleKeyEvent(type: .keyDown, event: space))
+        XCTAssertEqual(app.testCapturedText(), "Бондаренко ")
+    }
+
+    func testOpeningQuoteBeforeAnEnglishWordStays() throws {
+        let app = makeApp()
+        app.testLatinLayoutOverride = true
+        try type("\"hello", into: app)
+        let space = try keyEvent(character: " ")
+        XCTAssertTrue(app.testHandleKeyEvent(type: .keyDown, event: space)?.takeUnretainedValue() === space)
+        XCTAssertEqual(app.testCapturedText(), "")
+    }
+
     func testWebFieldsAreToldApartFromNativeOnes() {
         // Attribute names Chrome reported for a <textarea> on a page and for
         // the name field of its Save sheet: AX writes failing in the first

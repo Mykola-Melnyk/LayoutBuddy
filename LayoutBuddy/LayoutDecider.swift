@@ -72,6 +72,32 @@ struct LayoutDecider {
         return (core, trailing, decide(core, typedIn: source))
     }
 
+    /// "<jylfhtyrj" is "Бондаренко": Shift with a key that is punctuation on
+    /// the Latin layout types a capital letter on the Ukrainian one
+    /// (< > { } : " ~ are Б Ю Х Ї Ж Є Ґ). Typed right before a word that
+    /// was typed in the wrong layout, it is that capital, not punctuation.
+    /// Nil when that reading doesn't apply: the key then stays as typed
+    /// ("\"hello" keeps its quote).
+    func decide(token: String, afterShiftedKey key: Character, typedIn source: Script) -> (core: String, trailing: String, decision: Decision)? {
+        guard source == .latin, !key.isLetter, let first = token.first, first.isLetter, first.isLowercase,
+              case let capital = KeyboardLayoutConverter.convert(String(key), from: .latin, to: .cyrillic),
+              capital.count == 1, let letter = capital.first, letter.isLetter, letter.isUppercase else { return nil }
+        let whole = String(key) + token
+        // Undone before: the key was meant as typed.
+        if isUserWord(whole, source) { return (whole, "", .keep) }
+        let (core, trailing, decision) = decide(token: token, typedIn: source)
+        switch decision {
+        case .convert(let converted):
+            return (String(key) + core, trailing, .convert(capital + converted))
+        case .ambiguous(let converted) where knows(capital + converted, in: .cyrillic):
+            return (String(key) + core, trailing, .convert(capital + converted))
+        case .keep, .ambiguous, .fixCase:
+            let converted = KeyboardLayoutConverter.convert(core, from: .latin, to: .cyrillic)
+            guard converted != core, knows(capital + converted, in: .cyrillic) else { return nil }
+            return (String(key) + core, trailing, .convert(capital + converted))
+        }
+    }
+
     /// - Parameters:
     ///   - word: the typed word, trailing punctuation already removed.
     ///   - source: the script it was typed in.

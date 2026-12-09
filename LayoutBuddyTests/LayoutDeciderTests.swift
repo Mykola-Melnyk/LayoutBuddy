@@ -24,6 +24,23 @@ final class LayoutDeciderTests: XCTestCase {
         XCTAssertEqual(decider.decide("j[jxt", typedIn: .latin), .convert("охоче"))
     }
 
+    func testShiftedKeyBeforeAMistypedWordIsItsCapital() {
+        // "<" is Shift+Б, "{" Shift+Х, ":" Shift+Ж on Ukrainian-PC.
+        let surname = decider.decide(token: "jylfhtyrj", afterShiftedKey: "<", typedIn: .latin)
+        XCTAssertEqual(surname?.core, "<jylfhtyrj")
+        XCTAssertEqual(surname?.decision, .convert("Бондаренко"))
+        XCTAssertEqual(decider.decide(token: "nj", afterShiftedKey: "{", typedIn: .latin)?.decision, .convert("Хто"))
+        XCTAssertEqual(decider.decide(token: "bnnz", afterShiftedKey: ":", typedIn: .latin)?.decision, .convert("Життя"))
+    }
+
+    func testShiftedKeyBeforeAWordTypedRightStaysPunctuation() {
+        XCTAssertNil(decider.decide(token: "hello", afterShiftedKey: "\"", typedIn: .latin))
+        XCTAssertNil(decider.decide(token: "div", afterShiftedKey: "<", typedIn: .latin))
+        XCTAssertNil(decider.decide(token: "ghbdsn", afterShiftedKey: "(", typedIn: .latin), "same key in both layouts")
+        XCTAssertNil(decider.decide(token: "Jylfhtyrj", afterShiftedKey: "<", typedIn: .latin), "already capitalized")
+        XCTAssertNil(decider.decide(token: "руддщ", afterShiftedKey: "<", typedIn: .cyrillic))
+    }
+
     func testTrailingKeyIsALetterWhenThatMakesAKnownWord() {
         let result = decider.decide(token: "lzre.", typedIn: .latin)
         XCTAssertEqual(result.core, "lzre.")
