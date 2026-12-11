@@ -798,6 +798,21 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.testCapturedText(), "")
     }
 
+    func testWordStartIsCheckedAtTheEndOfAFieldWithoutACaret() {
+        // Warp reports its whole terminal as the field's text and no caret;
+        // the line being typed is at its end.
+        let warp = "Cloning into 'x'...\n~/repo git:(main) 0 • +0 -0 ghbdsn " as NSString
+        let caret = AppCoordinator.caretForWholeWordCheck(text: warp, selection: nil)
+        XCTAssertEqual(caret, warp.length)
+        XCTAssertTrue(WordReplacementPlanner.isWholeWord("ghbdsn", beforeCaret: caret!, in: warp))
+        // The tail of a longer word is still left alone.
+        let tail = "~/repo $ cdghbdsn " as NSString
+        XCTAssertFalse(WordReplacementPlanner.isWholeWord("ghbdsn", beforeCaret: tail.length, in: tail))
+        // A reported caret is used as is; a selection means no check.
+        XCTAssertEqual(AppCoordinator.caretForWholeWordCheck(text: warp, selection: NSRange(location: 3, length: 0)), 3)
+        XCTAssertNil(AppCoordinator.caretForWholeWordCheck(text: warp, selection: NSRange(location: 3, length: 2)))
+    }
+
     func testWebFieldsAreToldApartFromNativeOnes() {
         // Attribute names Chrome reported for a <textarea> on a page and for
         // the name field of its Save sheet: AX writes failing in the first

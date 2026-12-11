@@ -1206,8 +1206,9 @@ final class AppCoordinator: NSObject {
                 }
                 guard let el = self.axFocusedElement() else { return skip("word start unknown, no AX") }
                 let target = AXTextTarget(element: el)
-                guard let text = target.text, let sel = target.selection, sel.length == 0,
-                      WordReplacementPlanner.isWholeWord(token, beforeCaret: sel.location, in: text as NSString) else {
+                guard let text = target.text,
+                      let caret = Self.caretForWholeWordCheck(text: text as NSString, selection: target.selection),
+                      WordReplacementPlanner.isWholeWord(token, beforeCaret: caret, in: text as NSString) else {
                     if retry { return check(after: Timing.fieldCatchUp, retry: false) }
                     return skip("\(token) is not a whole word in the field")
                 }
@@ -1221,6 +1222,15 @@ final class AppCoordinator: NSObject {
             }
         }
         check(after: Timing.commitDelay, retry: true)
+    }
+
+    /// Where a word whose start we didn't see should end in the field: at
+    /// the caret, or — for a field that reports its text but no caret, like
+    /// Warp's terminal — at the end of the text, where typing goes. Nil while
+    /// text is selected.
+    static func caretForWholeWordCheck(text: NSString, selection: NSRange?) -> Int? {
+        guard let selection else { return text.length }
+        return selection.length == 0 ? selection.location : nil
     }
 
     private func oppositeLanguagePrefix(_ prefix: String) -> String {
