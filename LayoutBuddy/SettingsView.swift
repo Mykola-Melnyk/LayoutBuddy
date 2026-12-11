@@ -4,7 +4,7 @@ import ServiceManagement
 struct SettingsView: View {
     @ObservedObject var dictionary: UserDictionary
 
-    init(dictionary: UserDictionary = UserDictionary()) {
+    init(dictionary: UserDictionary = .shared) {
         self.dictionary = dictionary
     }
 
@@ -18,7 +18,7 @@ struct SettingsView: View {
                 .tabItem { Text("Dictionary") }
         }
         .padding(20)
-        .frame(width: 720)
+        .frame(width: 860)
     }
 }
 
@@ -27,14 +27,24 @@ private struct DictionarySettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Words added here are treated as correctly spelled, so LayoutBuddy won't auto-convert them. Add words via right-click → Services, or below.")
+            Text("English and Ukrainian: words treated as correctly spelled, so LayoutBuddy won't auto-convert them. Add words via right-click → Services, or below.\nAlways convert: words to convert into whenever they come out typed in the other layout — add “claude” and “сдфгву” always becomes “claude”.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(alignment: .top, spacing: 16) {
-                DictionaryColumn(language: .english, dictionary: dictionary)
-                DictionaryColumn(language: .ukrainian, dictionary: dictionary)
+                DictionaryColumn(title: UserDictionary.Language.english.displayName,
+                                 words: dictionary.english,
+                                 add: { dictionary.add($0, to: [.english]) },
+                                 remove: { dictionary.remove($0, from: .english) })
+                DictionaryColumn(title: UserDictionary.Language.ukrainian.displayName,
+                                 words: dictionary.ukrainian,
+                                 add: { dictionary.add($0, to: [.ukrainian]) },
+                                 remove: { dictionary.remove($0, from: .ukrainian) })
+                DictionaryColumn(title: "Always convert",
+                                 words: dictionary.alwaysConvert,
+                                 add: { dictionary.addAlwaysConvert($0) },
+                                 remove: { dictionary.removeAlwaysConvert($0) })
             }
             Spacer()
         }
@@ -42,16 +52,16 @@ private struct DictionarySettingsView: View {
 }
 
 private struct DictionaryColumn: View {
-    let language: UserDictionary.Language
-    @ObservedObject var dictionary: UserDictionary
+    let title: String
+    let words: [String]
+    let add: (String) -> Void
+    let remove: (String) -> Void
     @State private var newWord = ""
-
-    private var words: [String] { dictionary.words(for: language) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(language.displayName).font(.headline)
+                Text(title).font(.headline)
                 Spacer()
                 Text("\(words.count)").foregroundStyle(.secondary)
             }
@@ -62,7 +72,7 @@ private struct DictionaryColumn: View {
                         Text(word)
                         Spacer()
                         Button {
-                            dictionary.remove(word, from: language)
+                            remove(word)
                         } label: {
                             Image(systemName: "minus.circle.fill")
                         }
@@ -76,16 +86,16 @@ private struct DictionaryColumn: View {
             HStack {
                 TextField("Add a word…", text: $newWord)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit(add)
-                Button("Add", action: add)
+                    .onSubmit(submit)
+                Button("Add", action: submit)
                     .disabled(newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .frame(maxWidth: .infinity)
     }
 
-    private func add() {
-        dictionary.add(newWord, to: [language])
+    private func submit() {
+        add(newWord)
         newWord = ""
     }
 }

@@ -20,13 +20,23 @@ final class UserDictionary: ObservableObject {
     /// Sorted, human-readable word lists for the UI.
     @Published private(set) var english: [String] = []
     @Published private(set) var ukrainian: [String] = []
+    /// Words to always convert into when typed in the other layout ("claude"
+    /// for "сдфгву"), whatever the letter statistics say.
+    @Published private(set) var alwaysConvert: [String] = []
 
     private let defaults: UserDefaults
     private let storageKey = "UserDictionary"
+    private let alwaysConvertKey = "AlwaysConvert"
 
     // Lowercased sets for fast, case-insensitive, thread-safe lookup.
     private let lock = NSLock()
     private var sets: [Language: Set<String>] = [.english: [], .ukrainian: []]
+    private var alwaysConvertSet: Set<String> = []
+
+    /// The app's one dictionary: Settings opened from the app menu and the
+    /// event tap must see the same lists, or words added there would only
+    /// count after a restart.
+    static let shared = UserDictionary()
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -45,7 +55,31 @@ final class UserDictionary: ObservableObject {
         return sets[language]?.contains(key) ?? false
     }
 
+    /// True if `word` is on the always-convert list.
+    func alwaysConverts(_ word: String) -> Bool {
+        let key = normalized(word)
+        guard !key.isEmpty else { return false }
+        lock.lock(); defer { lock.unlock() }
+        return alwaysConvertSet.contains(key)
+    }
+
     // MARK: - Editing (main thread)
+
+    /// Adds a word to the always-convert list. Returns whether it was new.
+    @discardableResult
+    func addAlwaysConvert(_ word: String) -> Bool {
+        let key = normalized(word)
+        guard !key.isEmpty else { return false }
+        lock.lock(); let inserted = alwaysConvertSet.insert(key).inserted; lock.unlock()
+        if inserted { publish(); save() }
+        return inserted
+    }
+
+    func removeAlwaysConvert(_ word: String) {
+        let key = normalized(word)
+        lock.lock(); let removed = alwaysConvertSet.remove(key) != nil; lock.unlock()
+        if removed { publish(); save() }
+    }
 
     /// Adds a word to one or more languages. Returns the languages it was newly
     /// added to (empty if it was already present everywhere requested).
@@ -94,7 +128,8 @@ final class UserDictionary: ObservableObject {
     private func publish() {
         let en = snapshot(.english)
         let uk = snapshot(.ukrainian)
-        let apply = { self.english = en; self.ukrainian = uk }
+        lock.lock(); let always = alwaysConvertSet.sorted(); lock.unlock()
+        let apply = { self.english = en; self.ukrainian = uk; self.alwaysConvert = always }
         if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
 
@@ -102,13 +137,17 @@ final class UserDictionary: ObservableObject {
         lock.lock()
         let payload = [Language.english.rawValue: Array(sets[.english] ?? []),
                        Language.ukrainian.rawValue: Array(sets[.ukrainian] ?? [])]
+        let always = Array(alwaysConvertSet)
         lock.unlock()
         if let data = try? JSONEncoder().encode(payload) {
             defaults.set(data, forKey: storageKey)
         }
+        defaults.set(always, forKey: alwaysConvertKey)
     }
 
     private func load() {
+        let always = (defaults.stringArray(forKey: alwaysConvertKey) ?? []).map(normalized)
+        lock.lock(); alwaysConvertSet = Set(always.filter { !$0.isEmpty }); lock.unlock()
         guard let data = defaults.data(forKey: storageKey),
               let payload = try? JSONDecoder().decode([String: [String]].self, from: data) else {
             publish(); return

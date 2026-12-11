@@ -30,6 +30,9 @@ struct LayoutDecider {
     var ukrainian: LanguageModel = .ukrainian
     /// The user's own word lists, which count as known words.
     var isUserWord: (String, Script) -> Bool = { _, _ in false }
+    /// The user's always-convert list: a word typed in the wrong layout that
+    /// converts into one of these is converted, whatever the statistics say.
+    var isAlwaysConverted: (String) -> Bool = { _ in false }
     /// Whether to fix two capitals at the start of a word (a Settings toggle).
     var fixesTwoInitialCapitals: () -> Bool = { true }
     /// How much more language-like (mean log-probability per letter) the
@@ -131,6 +134,10 @@ struct LayoutDecider {
         let converted = KeyboardLayoutConverter.convert(word, from: source, to: target)
         guard !word.isEmpty, !converted.isEmpty, converted != word else { return .keep }
 
+        // The user's always-convert list ("сдфгву" → "claude"), unless they
+        // undid it and the typed word was learned as meant.
+        if !isUserWord(word, source), Self.isOnList(converted, isAlwaysConverted) { return .convert(converted) }
+
         // getValue, iPhone, McDonald: identifiers and brands, not layout slips.
         if hasInnerCapital(word) { return .keep }
 
@@ -173,6 +180,14 @@ struct LayoutDecider {
     }
 
     // MARK: - Helpers
+
+    /// `converted` is on the list, alone or followed by punctuation keys
+    /// typed with it ("сдфгвую" → "claude.").
+    private static func isOnList(_ converted: String, _ contains: (String) -> Bool) -> Bool {
+        if contains(converted) { return true }
+        let core = String(converted.reversed().drop(while: { !$0.isLetter && !$0.isNumber }).reversed())
+        return !core.isEmpty && core != converted && contains(core)
+    }
 
     private func model(for script: Script) -> LanguageModel {
         script == .latin ? english : ukrainian
