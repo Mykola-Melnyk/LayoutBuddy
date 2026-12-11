@@ -41,6 +41,25 @@ final class LayoutDeciderTests: XCTestCase {
         XCTAssertNil(decider.decide(token: "руддщ", afterShiftedKey: "<", typedIn: .cyrillic))
     }
 
+    func testAlwaysConvertListWins() {
+        var decider = LayoutDecider()
+        decider.isAlwaysConverted = { $0.lowercased() == "ghbdsn" || $0.lowercased() == "claude" }
+        // "привіт" is a word typed right, but the user wants it converted.
+        XCTAssertEqual(decider.decide("привіт", typedIn: .cyrillic), .convert("ghbdsn"))
+        XCTAssertEqual(decider.decide(token: "Сдфгву", typedIn: .cyrillic).decision, .convert("Claude"))
+        // The "." key typed with it comes along: "ю" is "." on the Latin layout.
+        XCTAssertEqual(decider.decide(token: "сдфгвую", typedIn: .cyrillic).decision, .convert("claude."))
+        // Only into the word on the list, not out of it.
+        XCTAssertEqual(decider.decide("claude", typedIn: .latin), .keep)
+    }
+
+    func testAlwaysConvertYieldsToAWordLearnedFromUndo() {
+        var decider = LayoutDecider()
+        decider.isAlwaysConverted = { $0 == "claude" }
+        decider.isUserWord = { word, script in word == "сдфгву" && script == .cyrillic }
+        XCTAssertNotEqual(decider.decide("сдфгву", typedIn: .cyrillic), .convert("claude"))
+    }
+
     func testTrailingKeyIsALetterWhenThatMakesAKnownWord() {
         let result = decider.decide(token: "lzre.", typedIn: .latin)
         XCTAssertEqual(result.core, "lzre.")

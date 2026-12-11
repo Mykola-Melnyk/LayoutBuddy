@@ -381,6 +381,16 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertEqual(app.testCapturedText(), "")   // left as typed
     }
 
+    func testWordOnTheAlwaysConvertListIsConverted() throws {
+        let dict = UserDictionary(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        dict.addAlwaysConvert("claude")
+        let app = makeApp(dictionary: dict)
+        app.testLatinLayoutOverride = false
+        try type("Сдфгву", into: app)
+        XCTAssertNil(app.testHandleKeyEvent(type: .keyDown, event: try keyEvent(character: " ")))
+        XCTAssertEqual(app.testCapturedText(), "Claude ")
+    }
+
     func testCorrectlyTypedCyrillicWordIsKept() throws {
         let app = makeApp()
         try type("файлу", into: app)
@@ -1283,6 +1293,21 @@ final class UserDictionaryTests: XCTestCase {
         XCTAssertFalse(d.contains("kyiv", languagePrefix: "uk"))
         d.remove("kyiv", from: .english)
         XCTAssertFalse(d.contains("kyiv", languagePrefix: "en"))
+    }
+
+    func testAlwaysConvertListIsCaseInsensitiveAndKept() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let d = UserDictionary(defaults: defaults)
+        XCTAssertTrue(d.addAlwaysConvert(" Claude "))
+        XCTAssertFalse(d.addAlwaysConvert("claude"))
+        XCTAssertTrue(d.alwaysConverts("CLAUDE"))
+        XCTAssertEqual(d.alwaysConvert, ["claude"])
+        XCTAssertFalse(d.contains("claude", languagePrefix: "en"), "a separate list")
+        XCTAssertTrue(UserDictionary(defaults: defaults).alwaysConverts("claude"), "saved")
+        d.removeAlwaysConvert("Claude")
+        XCTAssertFalse(UserDictionary(defaults: defaults).alwaysConverts("claude"))
     }
 
     func testAddToBothLanguages() throws {

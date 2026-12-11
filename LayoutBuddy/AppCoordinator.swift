@@ -297,13 +297,14 @@ final class AppCoordinator: NSObject {
     let userDictionary: UserDictionary
 
     init(preferences: LayoutPreferences = LayoutPreferences(),
-         userDictionary: UserDictionary = UserDictionary()) {
+         userDictionary: UserDictionary = .shared) {
         self.preferences = preferences
         self.userDictionary = userDictionary
         self.decider = LayoutDecider(
             isUserWord: { [userDictionary] word, script in
                 userDictionary.contains(word, languagePrefix: script.languagePrefix)
             },
+            isAlwaysConverted: { [userDictionary] word in userDictionary.alwaysConverts(word) },
             fixesTwoInitialCapitals: {
                 UserDefaults.standard.object(forKey: LayoutPreferences.fixTwoInitialCapitalsKey) as? Bool ?? true
             })
