@@ -163,6 +163,7 @@ final class AppCoordinator: NSObject {
         var wordsAhead: Int = 0            // words typed after this one
         var charsAfter: Int = 0            // chars between the word and the caret when saved
         var typedMark: Int? = nil          // `typedChars` when saved; nil: keystrokes can't reach it
+        var caretMoved = false             // the caret may have moved other than by typing since
     }
     private var ambiguityStack: [AmbiguousCandidate] = []
     private let ambiguityMax = 5
@@ -677,7 +678,7 @@ final class AppCoordinator: NSObject {
         // A click can put the caret anywhere, or in another field entirely —
         // except a click on our own menu, whose actions need the pending state.
         if isMouseDown(event.type) {
-            if !isClickOnOwnWindow(event) { loseTrackOfText("click") }
+            if !isClickOnOwnWindow(event) { loseTrackOfText("click on \(clickedWindowOwner(event))") }
             return Unmanaged.passUnretained(event)
         }
 
@@ -912,11 +913,39 @@ final class AppCoordinator: NSObject {
 
     /// True for clicks on LayoutBuddy's own status item, menu or windows.
     private func isClickOnOwnWindow(_ event: CGEvent) -> Bool {
+        // Our menu-bar icon: the window under it may be the system's.
+        if menuBar.statusItemContains(quartzPoint: event.location) { return true }
         let number = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
+        // The menu bar itself reports no window. A click there only opens a
+        // menu; choosing an item in another app's menu is a click on that
+        // menu's window, which still loses track.
+        if number <= 0, Self.isInMenuBar(event.location) { return true }
         guard number > 0,
               let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number)) as? [[String: Any]],
               let pid = info.first?[kCGWindowOwnerPID as String] as? pid_t else { return false }
         return pid == ProcessInfo.processInfo.processIdentifier
+    }
+
+    /// Whether a global point (Quartz coordinates, top-left origin) is in the
+    /// menu bar strip at the top of a screen.
+    private static func isInMenuBar(_ point: CGPoint) -> Bool {
+        guard let primaryHeight = NSScreen.screens.first?.frame.maxY else { return false }
+        let barHeight = max(NSStatusBar.system.thickness, 24)
+        return NSScreen.screens.contains { screen in
+            let top = primaryHeight - screen.frame.maxY
+            return point.x >= screen.frame.minX && point.x < screen.frame.maxX
+                && point.y >= top && point.y < top + barHeight + 8
+        }
+    }
+
+    /// For the diagnostics log: which app owns the window that was clicked.
+    private func clickedWindowOwner(_ event: CGEvent) -> String {
+        guard enableDiagnostics else { return "?" }
+        let number = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
+        guard number > 0,
+              let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number)) as? [[String: Any]],
+              let owner = info.first?[kCGWindowOwnerName as String] as? String else { return "window \(number)" }
+        return owner
     }
 
     private func isCaretNavigationKey(_ keyCode: CGKeyCode) -> Bool {
@@ -942,6 +971,7 @@ final class AppCoordinator: NSObject {
         startRun()
         textBeforeWordUnknown = true
         ambiguityStack.removeAll { $0.keystrokeOnly }
+        for i in ambiguityStack.indices { ambiguityStack[i].caretMoved = true }
         if lastCorrectionUndo?.keystrokeOnly == true {
             lastCorrectionUndo = nil
         }
@@ -1414,6 +1444,7 @@ final class AppCoordinator: NSObject {
     // MARK: - Ambiguity actions
 
     private func correctLastAmbiguousWord() {
+        dlog("[AMBIG] convert requested — stack=\(ambiguityStack.count) blind=\(ambiguityStack.filter(\.keystrokeOnly).count)")
         if ambiguityStack.isEmpty {
             // Nothing ambiguous: flip back an automatic correction only if it
             // just happened. Reaching for an older one surprised people and,
@@ -2177,75 +2208,59 @@ final class AppCoordinator: NSObject {
         }
     }
 
-    private func captureAmbiguity(original: String, converted: String, targetLangPrefix: String, charsAfter: Int, typedMark: Int) {
-        if let el = axFocusedElement(), let caret = axSelectedRange(el) {
+    /// Saves an ambiguous word with its place in the focused field. The word
+    /// must sit right before the caret, past what was typed after it: the
+    /// field's text can lag behind the keys (the Claude app), and searching
+    /// back for the word then found an older copy of it on another line.
+    private func captureAmbiguity(original: String, converted: String, targetLangPrefix: String, charsAfter: Int, typedMark: Int,
+                                  attempt: Int = 1) {
+        if let el = axFocusedElement(), let caret = axSelectedRange(el), caret.length == 0 {
             let coreLen = (original as NSString).length
-            if caret.location >= coreLen {
-                let wordStart = caret.location - coreLen
-                let wordRange = CFRange(location: wordStart, length: coreLen)
-                if let word = axStringForRange(el, wordRange), word == original {
-                    let beforeStart = max(0, wordStart - contextRadius)
-                    let beforeRange = CFRange(location: beforeStart, length: wordStart - beforeStart)
-                    let afterRange = CFRange(location: caret.location, length: contextRadius)
-                    let before = axStringForRange(el, beforeRange) ?? ""
-                    let after = axStringForRange(el, afterRange) ?? ""
-
-                    let cand = AmbiguousCandidate(
-                        element: el,
-                        pid: axPID(el),
-                        range: wordRange,
-                        original: original,
-                        converted: converted,
-                        before: before,
-                        after: after,
-                        when: CFAbsoluteTimeGetCurrent(),
-                        targetLangPrefix: targetLangPrefix,
-                        keystrokeOnly: false,
-                        wordsAhead: 0,
-                        charsAfter: charsAfter,
-                        typedMark: typedMark
-                    )
-                    ambiguityStack.append(cand)
-                    if ambiguityStack.count > ambiguityMax { _ = ambiguityStack.removeFirst() }
-                    dlog("[TIE] saved: “\(original)” → “\(converted)” — stack=\(ambiguityStack.count)")
-                    return
-                }
-
-                // Fallback to older full-string search
-                if let full = axStringValue(el) {
-                    let ns = full as NSString
-                    let searchStart = max(0, caret.location - coreLen - 64)
-                    let window = NSRange(location: searchStart, length: max(0, caret.location - searchStart))
-                    let found = ns.range(of: original, options: [.backwards], range: window)
-                    if found.location != NSNotFound {
-                        let beforeLen = min(contextRadius, found.location)
-                        let afterStart = found.location + found.length
-                        let afterLen = min(contextRadius, ns.length - afterStart)
-                        let before = ns.substring(with: NSRange(location: found.location - beforeLen, length: beforeLen))
-                        let after  = ns.substring(with: NSRange(location: afterStart, length: afterLen))
-
-                        let cand = AmbiguousCandidate(
-                            element: el,
-                            pid: axPID(el),
-                            range: CFRange(location: found.location, length: found.length),
-                            original: original,
-                            converted: converted,
-                            before: before,
-                            after: after,
-                            when: CFAbsoluteTimeGetCurrent(),
-                            targetLangPrefix: targetLangPrefix,
-                            keystrokeOnly: false,
-                            wordsAhead: 0,
-                            charsAfter: charsAfter,
-                            typedMark: typedMark
-                        )
-                        ambiguityStack.append(cand)
-                        if ambiguityStack.count > ambiguityMax { _ = ambiguityStack.removeFirst() }
-                        dlog("[TIE] saved: “\(original)” → “\(converted)” — stack=\(ambiguityStack.count)")
-                        return
-                    }
-                }
+            let typedSince = max(0, typedChars - typedMark)
+            let expectedStart = caret.location - typedSince - charsAfter - coreLen
+            // Look only right before the caret, allowing a character or two of
+            // slack: the Claude app counts a line break differently in its
+            // text than in its caret position.
+            let readWord: (Int) -> String? = { start in
+                start >= 0 ? self.axStringForRange(el, CFRange(location: start, length: coreLen)) : nil
             }
+            if let wordStart = Self.wordStart(of: original, near: expectedStart, slack: 2, read: readWord) {
+                let wordRange = CFRange(location: wordStart, length: coreLen)
+                let beforeStart = max(0, wordStart - contextRadius)
+                let before = axStringForRange(el, CFRange(location: beforeStart, length: wordStart - beforeStart)) ?? ""
+                let after = axStringForRange(el, CFRange(location: wordStart + coreLen, length: contextRadius)) ?? ""
+                let cand = AmbiguousCandidate(
+                    element: el,
+                    pid: axPID(el),
+                    range: wordRange,
+                    original: original,
+                    converted: converted,
+                    before: before,
+                    after: after,
+                    when: CFAbsoluteTimeGetCurrent(),
+                    targetLangPrefix: targetLangPrefix,
+                    keystrokeOnly: false,
+                    wordsAhead: 0,
+                    charsAfter: charsAfter,
+                    typedMark: typedMark
+                )
+                ambiguityStack.append(cand)
+                if ambiguityStack.count > ambiguityMax { _ = ambiguityStack.removeFirst() }
+                dlog("[TIE] saved: “\(original)” → “\(converted)” at \(wordStart) — stack=\(ambiguityStack.count)")
+                return
+            }
+            // The field hasn't caught up with the keys yet: look again shortly.
+            // The Claude app can take a while to show a new line's text.
+            if attempt < 12 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    self.captureAmbiguity(original: original, converted: converted, targetLangPrefix: targetLangPrefix,
+                                          charsAfter: charsAfter, typedMark: typedMark, attempt: attempt + 1)
+                }
+                return
+            }
+            let lookStart = max(0, expectedStart - 4)
+            let seen = axStringForRange(el, CFRange(location: lookStart, length: max(0, caret.location - lookStart))) ?? "nil"
+            dlog("[TIE] “\(original)” not found before the caret at \(caret.location) (expected at \(expectedStart), text there “\(seen)”); saving it for keystrokes")
         }
 
         pushBlindAmbiguity(original: original, converted: converted, targetLangPrefix: targetLangPrefix, charsAfter: charsAfter, typedMark: typedMark)
@@ -2279,8 +2294,18 @@ final class AppCoordinator: NSObject {
             }
 
             // Replace just the selected word (setting the whole value would
-            // yank the caret to the start of the field).
-            if axSetSelectedRange(el, finalRange) {
+            // yank the caret to the start of the field). Some fields report
+            // success yet keep the caret where it was (the Claude app): typing
+            // over a selection that isn't there would add the word at the caret.
+            let selected = axSetSelectedRange(el, finalRange) && axSelectedRange(el) == finalRange
+            if !selected {
+                let scope = axWriteScope(el)
+                if axWritesIgnored.insert(scope).inserted {
+                    dlog("[AX] selection not applied by pid \(scope.pid)\(scope.isWebContent ? " in web content" : ""); using keystrokes there from now on")
+                }
+                _ = axSetSelectedRange(el, caretBefore)
+            }
+            if selected {
                 let convertedLen = (cand.converted as NSString).length
                 let newCaret = adjustedCaret(caretBefore.location, afterReplacing: finalRange, withLength: convertedLen)
                 isSynthesizing = true
@@ -2318,8 +2343,85 @@ final class AppCoordinator: NSObject {
             }
         }
 
+        // The field can be read but ignores edits (Claude, other Electron
+        // apps): keystrokes do the edit, and the distance back to the word is
+        // read from the field instead of counted from typing — so a word a
+        // few words back is reached exactly, not only the one just typed.
+        // Measured after a short wait: Chromium applies (and undoes) a
+        // selection late, so right away the caret may not read as a caret.
+        if cand.element != nil {
+            fallbackNavigateAndReplace(cand, stepsBack: { [weak self] in
+                guard let self else { return nil }
+                // Counted from the keys typed since, if that's all that moved
+                // the caret: exact even where the field's text and caret
+                // count a line break differently (the Claude app).
+                if !cand.caretMoved, let typed = self.typedStepsBack(cand) { return typed }
+                return self.axStepsBackToWord(cand)
+            })
+            return
+        }
+
         // AX path failed → keystroke fallback
         fallbackNavigateAndReplace(cand)
+    }
+
+    /// Characters typed between the end of a saved word and the caret.
+    private func typedStepsBack(_ cand: AmbiguousCandidate) -> Int? {
+        guard let mark = cand.typedMark else { return nil }
+        let since = typedChars - mark
+        guard since >= 0, cand.charsAfter + since <= 200 else { return nil }
+        return cand.charsAfter + since
+    }
+
+    /// How many caret steps (characters as the arrow keys count them) lie
+    /// between the end of a saved word and the caret, read from the focused
+    /// field; nil unless that field is the word's own, the word is still
+    /// there and the caret is a plain caret after it.
+    private func axStepsBackToWord(_ cand: AmbiguousCandidate) -> Int? {
+        guard let saved = cand.range else { dlog("[NAVREP] no saved range"); return nil }
+        // The field that has focus now. Chromium (the Claude app) may hand out
+        // a new object for the same field, so it needn't equal the saved one;
+        // then the word must still be exactly where it was saved.
+        guard let el = axFocusedElement(), axPID(el) == cand.pid else { dlog("[NAVREP] focus moved to another app"); return nil }
+        let sameElement = cand.element.map { CFEqual($0, el) } ?? false
+        guard let caret = axSelectedRange(el), caret.length == 0 else { dlog("[NAVREP] no plain caret in the field"); return nil }
+        guard let full = axStringValue(el) else { dlog("[NAVREP] field text unreadable"); return nil }
+        let ns = full as NSString
+        let initial = NSRange(location: saved.location, length: saved.length)
+        let word: NSRange?
+        if sameElement {
+            word = relocateRange(initial, in: ns, expecting: cand.original, before: cand.before, after: cand.after)
+        } else {
+            word = NSMaxRange(initial) <= ns.length && ns.substring(with: initial) == cand.original ? initial : nil
+        }
+        guard let word else { dlog("[NAVREP] word not found where it was saved (same element: \(sameElement))"); return nil }
+        guard let steps = Self.caretSteps(from: NSMaxRange(word), to: caret.location, in: ns) else {
+            dlog("[NAVREP] caret \(caret.location) not within reach after the word at \(word.location)")
+            return nil
+        }
+        return steps
+    }
+
+    /// Where `word` starts, trying `expected` first and then up to `slack`
+    /// positions to either side, nearest first; `read` gives the text of the
+    /// word's length at a position.
+    static func wordStart(of word: String, near expected: Int, slack: Int, read: (Int) -> String?) -> Int? {
+        var candidates = [expected]
+        if slack > 0 { for d in 1...slack { candidates += [expected - d, expected + d] } }
+        return candidates.first { read($0) == word }
+    }
+
+    /// Arrow-key steps from `start` to `caret` (UTF-16 offsets): one per
+    /// character, so an emoji or "é" counts once. Nil when the caret isn't
+    /// after `start` or is too far away to walk back safely.
+    static func caretSteps(from start: Int, to caret: Int, in text: NSString, limit: Int = 200) -> Int? {
+        guard start <= caret, caret <= text.length else { return nil }
+        let between = text.substring(with: NSRange(location: start, length: caret - start))
+        // Fields count a line break differently in their text and in their
+        // caret position (the Claude app): don't walk across one by the text.
+        guard !between.contains(where: \.isNewline) else { return nil }
+        let steps = between.count
+        return steps <= limit ? steps : nil
     }
 
     /// Undo by locating the exact corrected string in the *currently* focused
@@ -2447,7 +2549,10 @@ final class AppCoordinator: NSObject {
         fallbackNavigateAndReplace(cand, recordUndo: false)
     }
 
-    private func fallbackNavigateAndReplace(_ cand: AmbiguousCandidate, recordUndo: Bool = true) {
+    /// - Parameter stepsBack: the distance from the caret back to the end of
+    ///   the word, when it is known better than from the keys typed since.
+    private func fallbackNavigateAndReplace(_ cand: AmbiguousCandidate, recordUndo: Bool = true,
+                                            stepsBack measuredSteps: (() -> Int?)? = nil) {
         #if DEBUG
         if isRunningUnitTests || testSimulationMode {
             if testSimulateAmbiguityOnTestText(cand), recordUndo {
@@ -2462,35 +2567,41 @@ final class AppCoordinator: NSObject {
             return
         }
         #endif
-        guard keystrokeStepsBack(wordsAhead: cand.wordsAhead, charsAfter: cand.charsAfter, typedMark: cand.typedMark) != nil else {
+        let steps: () -> Int? = measuredSteps ?? { [weak self] in
+            self?.keystrokeStepsBack(wordsAhead: cand.wordsAhead, charsAfter: cand.charsAfter, typedMark: cand.typedMark)
+        }
+        // A field-measured distance is read once the caret has settled.
+        guard measuredSteps != nil || steps() != nil else {
             dlog("[NAVREP] \(cand.original) is out of reach for keystrokes (words ahead \(cand.wordsAhead))")
             NSSound.beep()
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Timing.navReplace) { self.afterModifiersReleased {
             // Counted now: keys typed while we waited moved the caret too.
-            guard let stepsBack = self.keystrokeStepsBack(wordsAhead: cand.wordsAhead, charsAfter: cand.charsAfter,
-                                                          typedMark: cand.typedMark) else {
+            guard let stepsBack = steps() else {
                 self.dlog("[NAVREP] \(cand.original) went out of reach")
+                // Keep it: pressing again retries this word rather than
+                // reaching for an older one.
+                if measuredSteps != nil, recordUndo { self.ambiguityStack.append(cand) }
                 return NSSound.beep()
             }
             let mark = self.typedChars
             let curID = self.layoutManager.currentInputSourceID()
             let targetID = self.layoutID(forLanguagePrefix: cand.targetLangPrefix) ?? self.otherLayoutID()
-            self.dlog("[NAVREP] start synth=\(self.isSynthesizing) curID=\(curID) targetID=\(targetID) buffer=\(self.wordParser.buffer)")
+            self.dlog("[NAVREP] start stepsBack=\(stepsBack) wordsAhead=\(cand.wordsAhead) synth=\(self.isSynthesizing) curID=\(curID) targetID=\(targetID) buffer=\(self.wordParser.buffer)")
             self.isSynthesizing = true
 
-            // Only the word just typed is reachable here (see
-            // maxWordsBackKeystrokes): step back over the boundary typed after
-            // it, then erase it a character at a time. Selecting it instead
-            // lets Word's smart cut / word selection take the neighbouring
-            // space, and Pages mangled text typed over a selection.
+            // Counted from typing, only the word just typed is reachable (see
+            // maxWordsBackKeystrokes); read from the field, a few words back.
+            // Step back over what follows it, then erase it a character at a
+            // time. Selecting it instead lets Word's smart cut / word selection
+            // take the neighbouring space, and Pages mangled text typed over a
+            // selection.
             for _ in 0..<stepsBack { self.tapKey(.leftArrow) }
             self.sendBackspace(times: cand.original.count)
 
-            // Switch to target layout and type converted word
-            self.ensureSwitch(to: targetID) {
-                self.dlog("[NAVREP] typing \(cand.converted) on targetID=\(targetID)")
+            let typeIt = {
+                self.dlog("[NAVREP] typing \(cand.converted) on \(self.layoutManager.currentInputSourceID())")
                 self.typeUnicode(cand.converted)
                 if recordUndo {
                     self.rememberBlindUndo(
@@ -2504,9 +2615,18 @@ final class AppCoordinator: NSObject {
                 }
                 // Return caret to where it was
                 for _ in 0..<stepsBack { self.tapKey(.rightArrow) }
-                self.menuBar.updateStatusTitleAndColor()
                 self.playSwitchSound()
+                self.menuBar.updateStatusTitleAndColor()
                 self.isSynthesizing = false
+            }
+            // The word just typed sets the layout for what comes next. Words
+            // typed after it were in the current layout: keep it. The text
+            // goes in as Unicode, so it needs no switch — and switching away
+            // and back left the Claude app on the other layout.
+            if cand.wordsAhead > 0 {
+                typeIt()
+            } else {
+                self.ensureSwitch(to: targetID, done: typeIt)
             }
         } }
     }

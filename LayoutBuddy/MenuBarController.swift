@@ -77,6 +77,18 @@ final class MenuBarController: NSObject {
         }
     }
 
+    /// Whether a global point in Quartz coordinates (top-left origin, as
+    /// `CGEvent.location`) is on the status item's button. A click there opens
+    /// our menu; the window under the pointer may belong to the system menu
+    /// bar rather than to us, so its owner alone can't tell.
+    func statusItemContains(quartzPoint point: CGPoint) -> Bool {
+        guard let window = statusItem?.button?.window,
+              let primaryHeight = NSScreen.screens.first?.frame.maxY else { return false }
+        let frame = window.frame
+        let rect = CGRect(x: frame.minX, y: primaryHeight - frame.maxY, width: frame.width, height: frame.height)
+        return rect.contains(point)
+    }
+
     private func updateIcon() {
         guard installsStatusItem else { return }
         let work = { [self] in

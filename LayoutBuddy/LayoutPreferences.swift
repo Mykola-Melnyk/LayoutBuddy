@@ -94,10 +94,12 @@ final class LayoutPreferences {
                let hk = try? JSONDecoder().decode(Hotkey.self, from: data) {
                 return hk
             }
+            // Not ⌃⌥Space: that is macOS's own "Select next source in Input
+            // menu", which then flips the layout after our conversion.
             return Hotkey(
                 keyCode: CGKeyCode(kVK_Space),
-                modifiers: [.control, .option],
-                display: "⌃⌥Space"
+                modifiers: [.control, .option, .command],
+                display: "⌃⌥⌘Space"
             )
         }
         set {

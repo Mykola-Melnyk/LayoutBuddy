@@ -813,6 +813,31 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertNil(AppCoordinator.caretForWholeWordCheck(text: warp, selection: NSRange(location: 3, length: 2)))
     }
 
+    // An ambiguous word a few words back, in a field that ignores AX edits
+    // (the Claude app): the arrow-key distance is read from the field.
+    func testCaretStepsBackToAWordAreReadFromTheField() {
+        let text = "еру і щось там далі 👍" as NSString
+        let wordEnd = ("еру" as NSString).length
+        XCTAssertEqual(AppCoordinator.caretSteps(from: wordEnd, to: text.length, in: text), 18)   // the emoji is one step
+        XCTAssertEqual(AppCoordinator.caretSteps(from: wordEnd, to: wordEnd, in: text), 0)
+        XCTAssertNil(AppCoordinator.caretSteps(from: wordEnd, to: 1, in: text))                     // caret before the word
+        XCTAssertNil(AppCoordinator.caretSteps(from: 0, to: text.length, in: text, limit: 10))      // too far
+        let twoLines = "the і\nеру і" as NSString
+        XCTAssertNil(AppCoordinator.caretSteps(from: 3, to: twoLines.length, in: twoLines))         // across a line break
+    }
+
+    // The word is looked for right before the caret, with a little slack —
+    // never further back, where an older copy of it may be.
+    func testSavedWordIsLookedForOnlyNearWhereItWasTyped() {
+        let text = "the і щось\nthe " as NSString
+        let read: (Int) -> String? = { start in
+            start >= 0 && start + 3 <= text.length ? text.substring(with: NSRange(location: start, length: 3)) : nil
+        }
+        XCTAssertEqual(AppCoordinator.wordStart(of: "the", near: 11, slack: 2, read: read), 11)
+        XCTAssertEqual(AppCoordinator.wordStart(of: "the", near: 12, slack: 2, read: read), 11)   // off by one
+        XCTAssertNil(AppCoordinator.wordStart(of: "the", near: 6, slack: 2, read: read))          // not the older one at 0
+    }
+
     func testWebFieldsAreToldApartFromNativeOnes() {
         // Attribute names Chrome reported for a <textarea> on a page and for
         // the name field of its Save sheet: AX writes failing in the first
@@ -980,6 +1005,15 @@ final class LayoutBuddyTests: XCTestCase {
         XCTAssertTrue(app.testWordBuffer.isEmpty)
     }
 
+    // Opening our menu from the menu bar (no window under the pointer there)
+    // keeps what the menu's commands need.
+    func testClickInTheMenuBarKeepsTheBuffer() throws {
+        let app = makeApp()
+        try type("цщклі", into: app)
+        _ = app.testHandleKeyEvent(type: .leftMouseDown, event: try mouseDownEvent(at: CGPoint(x: 300, y: 5)))
+        XCTAssertEqual(app.testWordBuffer, "цщклі")
+    }
+
     func testClickMidWordDropsBufferAndSkipsTheFragment() throws {
         let app = makeApp()
 
@@ -1118,9 +1152,10 @@ final class LayoutBuddyTests: XCTestCase {
         return event
     }
 
-    private func mouseDownEvent() throws -> CGEvent {
+    /// A click inside a window (below the menu bar) unless told otherwise.
+    private func mouseDownEvent(at point: CGPoint = CGPoint(x: 300, y: 300)) throws -> CGEvent {
         try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
-                              mouseCursorPosition: .zero, mouseButton: .left))
+                              mouseCursorPosition: point, mouseButton: .left))
     }
 
     private func firstCharacterCode(from event: CGEvent) throws -> UniChar {
@@ -1500,7 +1535,7 @@ final class LayoutPreferencesTests: XCTestCase {
         XCTAssertEqual(prefs.toggleHotkey,
                        Hotkey(keyCode: CGKeyCode(kVK_ANSI_0), modifiers: [.control, .option, .command], display: "⌃⌥⌘0"))
         XCTAssertEqual(prefs.convertHotkey,
-                       Hotkey(keyCode: CGKeyCode(kVK_Space), modifiers: [.control, .option], display: "⌃⌥Space"))
+                       Hotkey(keyCode: CGKeyCode(kVK_Space), modifiers: [.control, .option, .command], display: "⌃⌥⌘Space"))
         XCTAssertEqual(prefs.forceCorrectHotkey,
                        Hotkey(keyCode: CGKeyCode(kVK_ANSI_F), modifiers: [.control, .option, .command], display: "⌃⌥⌘F"))
         XCTAssertEqual(prefs.undoCorrectionHotkey,
