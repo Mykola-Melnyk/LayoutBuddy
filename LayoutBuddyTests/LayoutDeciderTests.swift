@@ -131,10 +131,17 @@ final class LayoutDeciderTests: XCTestCase {
         XCTAssertEqual(decider.decide("IDs", typedIn: .latin), .keep)
     }
 
-    func testTwoInitialCapitalsOnlyFixKnownWords() {
-        for word in ["OAuth", "CMake", "VMware", "IPython", "IPsec", "DBus", "MBps", "GBps", "KBps"] {
+    func testTwoInitialCapitalsLeaveNamesSpelledThatWayAlone() {
+        for word in ["OAuth", "CMake", "VMware", "IPython", "IPsec", "DBus", "MBps", "GBps", "KBps", "JUnits"] {
             XCTAssertEqual(decider.decide(word, typedIn: .latin), .keep, word)
         }
+    }
+
+    // The word lists miss many forms ("літер"): the capitals are fixed anyway.
+    func testTwoInitialCapitalsAreFixedInWordsMissingFromTheWordList() {
+        XCTAssertEqual(decider.decide("ЛІтер", typedIn: .cyrillic), .fixCase("Літер"))
+        XCTAssertEqual(decider.decide("ВИправлення", typedIn: .cyrillic), .fixCase("Виправлення"))
+        XCTAssertEqual(decider.decide("KUbernetes", typedIn: .latin), .fixCase("Kubernetes"))
     }
 
     func testTwoInitialCapitalsRespectTheUserDictionary() {

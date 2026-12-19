@@ -106,17 +106,31 @@ struct LayoutDecider {
     ///   - source: the script it was typed in.
     func decide(_ word: String, typedIn source: Script) -> Decision {
         // "ПЕрших" / "GHbdsn": decide on the intended spelling. If the layout
-        // was right, only the capitals need fixing — and only into a word we
-        // know: "OAuth", "CMake", "MBps" are meant that way. The user's own
-        // words (learned from an undo) stay as typed.
-        if fixesTwoInitialCapitals(), !isUserWord(word, source), let fixed = Self.fixingTwoInitialCapitals(word) {
-            switch layoutDecision(fixed, typedIn: source) {
-            case .convert(let converted): return .convert(converted)
-            case .keep, .ambiguous, .fixCase:
-                if knows(fixed, in: source) { return .fixCase(fixed) }
-            }
+        // was right, only the capitals need fixing — whether or not the word
+        // is in our word lists, which miss plenty of forms ("ЛІтер"). Names
+        // spelled that way on purpose ("OAuth", "CMake", "MBps") and the
+        // user's own words (learned from an undo) stay as typed.
+        if fixesTwoInitialCapitals(), !isUserWord(word, source), !Self.isMeantWithTwoCapitals(word),
+           let fixed = Self.fixingTwoInitialCapitals(word) {
+            if case .convert(let converted) = layoutDecision(fixed, typedIn: source) { return .convert(converted) }
+            return .fixCase(fixed)
         }
         return layoutDecision(word, typedIn: source)
+    }
+
+    /// Names whose first two capitals are their real spelling. The trailing
+    /// punctuation is already removed; a plural or possessive is matched too.
+    static let meantWithTwoCapitals: Set<String> = [
+        "OAuth", "CMake", "VMware", "IPython", "IPsec", "DBus", "MBps", "GBps", "KBps", "TBps",
+        "JUnit", "NUnit", "XUnit", "JRuby", "CLion",
+    ]
+
+    static func isMeantWithTwoCapitals(_ word: String) -> Bool {
+        if meantWithTwoCapitals.contains(word) { return true }
+        for suffix in ["s", "'s", "’s"] where word.hasSuffix(suffix) {
+            if meantWithTwoCapitals.contains(String(word.dropLast(suffix.count))) { return true }
+        }
+        return false
     }
 
     /// "ПЕрших" → "Перших": the first two letters capital and at least two
