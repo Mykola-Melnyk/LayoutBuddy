@@ -104,6 +104,9 @@ private struct GeneralSettingsView: View {
     @AppStorage("PlaySoundAtLayoutConversion") private var playSoundAtConversion = true
     @AppStorage(LayoutPreferences.fixTwoInitialCapitalsKey) private var fixTwoInitialCapitals = true
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    // Sparkle's own defaults keys (see UpdateController).
+    @AppStorage("SUEnableAutomaticChecks") private var checkForUpdates = true
+    @AppStorage("SUAutomaticallyUpdate") private var installUpdates = false
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -120,6 +123,16 @@ private struct GeneralSettingsView: View {
                         try? SMAppService.mainApp.unregister()
                     }
                 }
+            Divider().padding(.vertical, 4)
+            Toggle("Check for updates automatically (daily)", isOn: $checkForUpdates)
+                .toggleStyle(.checkbox)
+            Toggle("Download and install updates automatically", isOn: $installUpdates)
+                .toggleStyle(.checkbox)
+                .disabled(!checkForUpdates)
+                .padding(.leading, 18)
+            Text("Without it, LayoutBuddy asks before installing. Updates are checked for in the menu too.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Spacer()
         }
     }
