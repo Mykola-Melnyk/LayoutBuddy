@@ -16,6 +16,7 @@ let package = Package(
             path: "LayoutBuddy",
             exclude: [
                 "AppDelegate.swift",
+                "UpdateController.swift",
                 "LayoutBuddyApp.swift",
                 "LayoutBuddy.entitlements",
                 "Assets.xcassets"

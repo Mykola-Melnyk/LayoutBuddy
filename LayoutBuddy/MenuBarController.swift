@@ -21,6 +21,17 @@ final class MenuBarController: NSObject {
     private var menu: NSMenu?
     private var isConversionOn = true
 
+    /// The app's updater (Sparkle), set before the menu is built. Nil in the
+    /// test package, which has no updater: the menu then has no update item.
+    final class UpdateHooks {
+        let checkForUpdates: () -> Void
+        /// A found update waiting to be installed, shown in the menu.
+        var pendingVersion: String?
+        var changed: (() -> Void)?
+        init(checkForUpdates: @escaping () -> Void) { self.checkForUpdates = checkForUpdates }
+    }
+    static var updateHooks: UpdateHooks?
+
     init(layoutManager: KeyboardLayoutManager, preferences: LayoutPreferences) {
         self.layoutManager = layoutManager
         self.preferences = preferences
@@ -67,6 +78,7 @@ final class MenuBarController: NSObject {
         statusItem.button?.action = #selector(statusItemClicked(_:))
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
+        Self.updateHooks?.changed = { [weak self] in self?.rebuildMenu() }
         updateIcon()
         rebuildMenu()
         updateStatusTitleAndColor()
@@ -144,6 +156,17 @@ final class MenuBarController: NSObject {
 
             menu.addItem(.separator())
 
+            let aboutItem = NSMenuItem(title: "About LayoutBuddy", action: #selector(showAbout), keyEquivalent: "")
+            aboutItem.target = self
+            menu.addItem(aboutItem)
+
+            if let updates = Self.updateHooks {
+                let title = updates.pendingVersion.map { "Install Update \($0)…" } ?? "Check for Updates…"
+                let updateItem = NSMenuItem(title: title, action: #selector(checkForUpdates), keyEquivalent: "")
+                updateItem.target = self
+                menu.addItem(updateItem)
+            }
+
             let permissionsItem = NSMenuItem(title: "Permissions…", action: #selector(openPermissions), keyEquivalent: "")
             permissionsItem.target = self
             menu.addItem(permissionsItem)
@@ -197,6 +220,15 @@ final class MenuBarController: NSObject {
 
     @objc private func quit() {
         onQuit?()
+    }
+
+    @objc private func showAbout() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(nil)
+    }
+
+    @objc private func checkForUpdates() {
+        Self.updateHooks?.checkForUpdates()
     }
 
     @objc private func toggleConversionMenu() {

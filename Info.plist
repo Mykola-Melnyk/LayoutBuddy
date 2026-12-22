@@ -6,6 +6,14 @@
 -->
 <plist version="1.0">
 <dict>
+	<!-- Self-updates (Sparkle): each GitHub Release carries the app and an
+	     appcast.xml for it, signed with the EdDSA key whose public half is below. -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/Mykola-Melnyk/LayoutBuddy/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>3jXGh58Qhzbg5Hyb/YWeAXzkNp3VeLxh4SA2j1vsusI=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
 	<key>NSServices</key>
 	<array>
 		<dict>
